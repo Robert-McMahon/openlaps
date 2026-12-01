@@ -1,7 +1,8 @@
 """The workbench service: one port for the page, its history and its live feed.
 
 - ``GET /`` and the built front end (``web/``, built into ``static/``).
-- ``GET /api/info``, ``/api/channels``, ``/api/history``: JSON.
+- ``GET /api/info``, ``/api/channels``, ``/api/history``, ``/api/sessions``,
+  ``/api/laps``: JSON.
 - ``/ws``: the sample feed. A page says which channels it shows and whether
   it wants them live or replayed from a past time; samples come back as the
   binary frames `pit.workbench.feed` describes.
@@ -76,6 +77,25 @@ _REPLAY_NEXT_SQL = """
 SELECT (extract(epoch FROM min(time)) * 1000)::float8
 FROM v_samples_named
 WHERE vehicle_id = %s AND channel = ANY(%s) AND time >= %s AND value IS NOT NULL
+"""
+_SESSIONS_SQL = """
+SELECT session_id, session_type, track_name,
+       (extract(epoch FROM min(lap_start_at)) * 1000)::float8,
+       (extract(epoch FROM max(crossed_at)) * 1000)::float8,
+       count(*)
+FROM v_session_laps
+WHERE vehicle_id = %s AND session_id IS NOT NULL AND lap_start_at IS NOT NULL
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC
+"""
+_LAPS_SQL = """
+SELECT session_lap,
+       (extract(epoch FROM lap_start_at) * 1000)::float8,
+       (extract(epoch FROM crossed_at) * 1000)::float8,
+       lap_time_s, lap_kind, clean, driver, stint_number
+FROM v_session_laps
+WHERE vehicle_id = %s AND session_id = %s AND lap_start_at IS NOT NULL
+ORDER BY session_lap
 """
 _MAX_FEED_CHANNELS = 128
 _REPLAY_RATES = (0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0)
@@ -272,6 +292,10 @@ class Workbench:
                 return _json({"channels": self.channels()})
             if url.path == "/api/history":
                 return await self._history(parse_qs(url.query))
+            if url.path == "/api/sessions":
+                return await self._sessions()
+            if url.path == "/api/laps":
+                return await self._laps(parse_qs(url.query))
             if url.path.startswith("/api/"):
                 return _json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             return self._static(url.path)
@@ -312,7 +336,10 @@ class Workbench:
             points = int(query.get("points", ["1200"])[0])
             if not channels or len(channels) > history.MAX_CHANNELS:
                 raise ValueError(f"name 1 to {history.MAX_CHANNELS} channels")
-            chosen = history.plan(from_ms, to_ms, points)
+            if query.get("detail", ["0"])[0] == "1":
+                chosen = history.plan_detail(from_ms, to_ms, len(channels))
+            else:
+                chosen = history.plan(from_ms, to_ms, points)
         except (KeyError, IndexError, ValueError) as exc:
             return _json({"error": f"bad request: {exc}"}, HTTPStatus.BAD_REQUEST)
         assert self.pool is not None
@@ -327,6 +354,64 @@ class Workbench:
             logger.warning("workbench: history query failed: %s", exc)
             return _json({"error": "history unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
         return _json(history.shape(chosen, channels, rows))
+
+    async def _rows(self, sql: str, parameters: tuple[object, ...]) -> list[tuple] | None:
+        """Rows for a small lookup query, or None while the database is away."""
+        assert self.pool is not None
+        try:
+            async with self.pool.connection(timeout=3.0) as conn:
+                cursor = await conn.execute(sql, parameters)
+                return await cursor.fetchall()
+        except Exception as exc:  # noqa: BLE001 - reported to the page as unavailable
+            logger.warning("workbench: lookup query failed: %s", exc)
+            return None
+
+    async def _sessions(self) -> Response:
+        """Sessions that have laps, newest first."""
+        rows = await self._rows(_SESSIONS_SQL, (self.settings.vehicle,))
+        if rows is None:
+            return _json({"error": "sessions unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+        return _json(
+            {
+                "sessions": [
+                    {
+                        "id": session_id,
+                        "type": session_type,
+                        "track": track,
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                        "laps": laps,
+                    }
+                    for session_id, session_type, track, start_ms, end_ms, laps in rows
+                ]
+            }
+        )
+
+    async def _laps(self, query: dict[str, list[str]]) -> Response:
+        """The laps of one session, in crossing order."""
+        session = query.get("session", [""])[0]
+        if not session:
+            return _json({"error": "bad request: name a session"}, HTTPStatus.BAD_REQUEST)
+        rows = await self._rows(_LAPS_SQL, (self.settings.vehicle, session))
+        if rows is None:
+            return _json({"error": "laps unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+        return _json(
+            {
+                "laps": [
+                    {
+                        "lap": lap,
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                        "time_s": time_s,
+                        "kind": kind,
+                        "clean": bool(clean),
+                        "driver": driver,
+                        "stint": stint,
+                    }
+                    for lap, start_ms, end_ms, time_s, kind, clean, driver, stint in rows
+                ]
+            }
+        )
 
     def _static(self, path: str) -> Response:
         root = self.settings.static_dir.resolve()

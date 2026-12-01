@@ -1,0 +1,343 @@
+// A track map panel: the car's line over the stretch the worksheet shows.
+//
+// In a lap view it draws the whole lap with the stretch in view at full
+// strength, and the reference lap in grey. In a time view it draws the line
+// for the visible time range. The shared crosshair is a dot on each line,
+// and pointing at the line moves the crosshair to that place.
+
+import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
+import { LAT_CHANNEL, LON_CHANNEL, type LapData, type Series, type Store } from "./store";
+import { SLOTS } from "./trace";
+
+const LINE = SLOTS[0];
+const REFERENCE = "#8f8f8f";
+const SURFACE = "#191919";
+const TEXT_SECONDARY = "#9c9c9c";
+const PADDING = 18;
+// A stationary car must not be magnified until receiver noise fills the panel.
+const MIN_EXTENT_M = 60;
+const METRES_PER_DEGREE = 111_320;
+const HOVER_REACH_PX = 40;
+
+interface Line {
+  lat: Float64Array;
+  lon: Float64Array;
+  /** Each point's place on the worksheet's axis. */
+  x: Float64Array;
+  n: number;
+}
+
+interface Bounds {
+  south: number;
+  north: number;
+  west: number;
+  east: number;
+}
+
+/** Pair latitude and longitude samples by time; `xOf` places each pair on the axis. */
+function pair(
+  latT: ArrayLike<number>,
+  latV: ArrayLike<number>,
+  lonT: ArrayLike<number>,
+  lonV: ArrayLike<number>,
+  xOf: (t: number) => number,
+): Line {
+  const line: Line = {
+    lat: new Float64Array(latT.length),
+    lon: new Float64Array(latT.length),
+    x: new Float64Array(latT.length),
+    n: 0,
+  };
+  let j = 0;
+  for (let i = 0; i < latT.length; i++) {
+    const t = latT[i];
+    while (j + 1 < lonT.length && lonT[j + 1] <= t) j++;
+    if (j >= lonT.length) break;
+    const lat = latV[i];
+    const lon = lonV[j];
+    // No fix reads as zero or nothing; neither is a place on the track.
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || (Math.abs(lat) < 1e-6 && Math.abs(lon) < 1e-6)) continue;
+    line.lat[line.n] = lat;
+    line.lon[line.n] = lon;
+    line.x[line.n] = xOf(t);
+    line.n++;
+  }
+  return line;
+}
+
+function widen(bounds: Bounds | null, line: Line): Bounds | null {
+  for (let i = 0; i < line.n; i++) {
+    const lat = line.lat[i];
+    const lon = line.lon[i];
+    if (!bounds) bounds = { south: lat, north: lat, west: lon, east: lon };
+    if (lat < bounds.south) bounds.south = lat;
+    if (lat > bounds.north) bounds.north = lat;
+    if (lon < bounds.west) bounds.west = lon;
+    if (lon > bounds.east) bounds.east = lon;
+  }
+  return bounds;
+}
+
+/** The index of the last point at or before `x`, or -1. */
+function indexAt(line: Line, x: number): number {
+  let lo = 0;
+  let hi = line.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (line.x[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+export const mapPanels = new Set<MapPanel>();
+
+export class MapPanel implements IContentRenderer {
+  readonly element: HTMLElement;
+  private readonly legend: HTMLElement;
+  private readonly canvas: HTMLCanvasElement;
+  private lat: Series | null = null;
+  private lon: Series | null = null;
+  private visible = true;
+  private legendText = "";
+  // Lap lines are rebuilt only when the lap, its samples or the axis change.
+  private readonly lapLines = new Map<string, { source: unknown; line: Line }>();
+  // In a time view the frame only grows, so the map holds still as the car laps.
+  private timeBounds: Bounds | null = null;
+  private timeBoundsKey = "";
+  // The main line as last drawn, for the pointer.
+  private drawn: { px: Float32Array; py: Float32Array; line: Line } | null = null;
+
+  constructor(private readonly store: Store) {
+    this.element = document.createElement("div");
+    this.element.className = "map";
+    this.legend = document.createElement("div");
+    this.legend.className = "map-legend";
+    this.canvas = document.createElement("canvas");
+    this.element.append(this.legend, this.canvas);
+    this.canvas.addEventListener("pointermove", (event) => this.point(event));
+    this.canvas.addEventListener("pointerleave", () => {
+      this.store.cursor = null;
+    });
+  }
+
+  init(_params: GroupPanelPartInitParameters): void {
+    this.lat = this.store.acquire(LAT_CHANNEL);
+    this.lon = this.store.acquire(LON_CHANNEL);
+    mapPanels.add(this);
+  }
+
+  onShow(): void {
+    this.visible = true;
+  }
+
+  onHide(): void {
+    this.visible = false;
+  }
+
+  dispose(): void {
+    mapPanels.delete(this);
+    if (this.lat) this.store.release(LAT_CHANNEL);
+    if (this.lon) this.store.release(LON_CHANNEL);
+    this.lat = this.lon = null;
+  }
+
+  private point(event: PointerEvent): void {
+    const drawn = this.drawn;
+    if (!drawn) return;
+    const box = this.canvas.getBoundingClientRect();
+    const x = event.clientX - box.left;
+    const y = event.clientY - box.top;
+    let best = -1;
+    let bestDistance = HOVER_REACH_PX * HOVER_REACH_PX;
+    for (let i = 0; i < drawn.line.n; i++) {
+      const dx = drawn.px[i] - x;
+      const dy = drawn.py[i] - y;
+      const distance = dx * dx + dy * dy;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
+    }
+    this.store.cursor = best >= 0 ? drawn.line.x[best] : null;
+  }
+
+  private lapLine(lap: LapData | null): Line | null {
+    if (!lap) return null;
+    const store = this.store;
+    const lat = lap.raw.get(LAT_CHANNEL);
+    const lon = lap.raw.get(LON_CHANNEL);
+    if (!lat || !lon || !lap.ready(store.axis)) return null;
+    const key = `${lap.session}|${lap.info.lap}|${store.axis}`;
+    const held = this.lapLines.get(key);
+    if (held && held.source === lat) return held.line;
+    const line = pair(lat.t, lat.avg, lon.t, lon.avg, (t) => lap.xOfT(t, store.axis));
+    if (this.lapLines.size > 8) this.lapLines.clear();
+    this.lapLines.set(key, { source: lat, line });
+    return line;
+  }
+
+  private timeLine(start: number, end: number): Line | null {
+    if (!this.lat || !this.lon) return null;
+    const latT: number[] = [];
+    const latV: number[] = [];
+    const lonT: number[] = [];
+    const lonV: number[] = [];
+    this.lat.forRange(start, end, (t, _lo, _hi, v) => {
+      latT.push(t);
+      latV.push(v);
+    });
+    this.lon.forRange(start, end, (t, _lo, _hi, v) => {
+      lonT.push(t);
+      lonV.push(v);
+    });
+    return pair(latT, latV, lonT, lonV, (t) => t);
+  }
+
+  draw(): void {
+    if (!this.visible) return;
+    const canvas = this.canvas;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (width < 60 || height < 60) return;
+    const dpr = canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.font = "12px system-ui, sans-serif";
+
+    const store = this.store;
+    const lapView = store.kind === "lap";
+    const end = store.viewEnd();
+    const start = end - store.span;
+    const main = lapView ? this.lapLine(store.laps[0]) : this.timeLine(start, end);
+    const reference = lapView ? this.lapLine(store.laps[1]) : null;
+    this.setLegend(lapView, reference !== null);
+
+    let bounds: Bounds | null = null;
+    if (lapView) {
+      if (main) bounds = widen(bounds, main);
+      if (reference) bounds = widen(bounds, reference);
+    } else {
+      const key = `${store.kind}|${store.epoch}`;
+      if (key !== this.timeBoundsKey) {
+        this.timeBoundsKey = key;
+        this.timeBounds = null;
+      }
+      if (main) this.timeBounds = widen(this.timeBounds, main);
+      bounds = this.timeBounds;
+    }
+    if (!main || main.n === 0 || !bounds) {
+      this.drawn = null;
+      ctx.fillStyle = TEXT_SECONDARY;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(lapView && !store.laps[0] ? "Choose a lap" : "No position in view", width / 2, height / 2);
+      return;
+    }
+
+    // Equirectangular about the middle of the frame: true to shape over a circuit.
+    const midLat = (bounds.south + bounds.north) / 2;
+    const midLon = (bounds.west + bounds.east) / 2;
+    const perLon = METRES_PER_DEGREE * Math.cos((midLat * Math.PI) / 180);
+    const metresWide = Math.max((bounds.east - bounds.west) * perLon, MIN_EXTENT_M);
+    const metresHigh = Math.max((bounds.north - bounds.south) * METRES_PER_DEGREE, MIN_EXTENT_M);
+    const scale = Math.min((width - 2 * PADDING) / metresWide, (height - 2 * PADDING) / metresHigh);
+    const xOf = (lon: number) => width / 2 + (lon - midLon) * perLon * scale;
+    const yOf = (lat: number) => height / 2 - (lat - midLat) * METRES_PER_DEGREE * scale;
+
+    const px = new Float32Array(main.n);
+    const py = new Float32Array(main.n);
+    for (let i = 0; i < main.n; i++) {
+      px[i] = xOf(main.lon[i]);
+      py[i] = yOf(main.lat[i]);
+    }
+    this.drawn = { px, py, line: main };
+
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    const stroke = (from: number, to: number, x: (i: number) => number, y: (i: number) => number) => {
+      if (to - from < 1) return;
+      ctx.beginPath();
+      ctx.moveTo(x(from), y(from));
+      for (let i = from + 1; i <= to; i++) ctx.lineTo(x(i), y(i));
+      ctx.stroke();
+    };
+
+    if (reference && reference.n > 1) {
+      ctx.strokeStyle = REFERENCE;
+      ctx.lineWidth = 1.5;
+      stroke(0,
+        reference.n - 1,
+        (i) => xOf(reference.lon[i]),
+        (i) => yOf(reference.lat[i]),
+      );
+    }
+    ctx.strokeStyle = LINE;
+    const first = Math.max(indexAt(main, start), 0);
+    const last = Math.max(indexAt(main, end), 0);
+    if (lapView && (first > 0 || last < main.n - 1)) {
+      // The rest of the lap, for context, behind the stretch in view.
+      ctx.globalAlpha = 0.3;
+      ctx.lineWidth = 2;
+      stroke(0, main.n - 1, (i) => px[i], (i) => py[i]);
+      ctx.globalAlpha = 1;
+    }
+    ctx.lineWidth = 2;
+    stroke(lapView ? first : 0, lapView ? last : main.n - 1, (i) => px[i], (i) => py[i]);
+
+    const dot = (x: number, y: number, colour: string, radius: number) => {
+      ctx.beginPath();
+      ctx.arc(x, y, radius + 2, 0, Math.PI * 2);
+      ctx.fillStyle = SURFACE;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = colour;
+      ctx.fill();
+    };
+    const cursor = store.cursor;
+    if (cursor !== null) {
+      if (reference) {
+        const i = indexAt(reference, cursor);
+        if (i >= 0) dot(xOf(reference.lon[i]), yOf(reference.lat[i]), REFERENCE, 4);
+      }
+      const i = indexAt(main, cursor);
+      if (i >= 0) dot(px[i], py[i], LINE, 5);
+    } else if (!lapView && store.kind === "live") {
+      // Where the car is now.
+      dot(px[main.n - 1], py[main.n - 1], LINE, 5);
+    }
+  }
+
+  private setLegend(lapView: boolean, hasReference: boolean): void {
+    const store = this.store;
+    const text = lapView
+      ? `${store.laps[0]?.info.lap ?? ""}|${hasReference ? store.laps[1]?.info.lap : ""}`
+      : store.kind;
+    if (text === this.legendText) return;
+    this.legendText = text;
+    const doc = this.element.ownerDocument;
+    const item = (colour: string, label: string) => {
+      const chip = doc.createElement("span");
+      chip.className = "map-key";
+      const swatch = doc.createElement("span");
+      swatch.className = "chip-swatch";
+      swatch.style.background = colour;
+      chip.append(swatch, label);
+      return chip;
+    };
+    this.legend.replaceChildren();
+    if (!lapView) {
+      this.legend.append(item(LINE, store.kind === "live" ? "Line over the window shown" : "Line over the range shown"));
+      return;
+    }
+    if (store.laps[0]) this.legend.append(item(LINE, `Lap ${store.laps[0].info.lap}`));
+    if (hasReference && store.laps[1]) this.legend.append(item(REFERENCE, `Reference lap ${store.laps[1].info.lap}`));
+  }
+}

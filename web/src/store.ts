@@ -1,4 +1,9 @@
-// The page's data: per-channel samples, the shared time view and the clock.
+// The page's data: per-channel samples, the shared view and the clock.
+//
+// A worksheet shows one of three kinds of view. "live" follows the car (or a
+// replay) on a time axis. "range" is a fixed stretch of time. "lap" is one
+// lap, with an optional reference lap, on an axis of distance or of time
+// into the lap. Every panel reads the same view and the same crosshair.
 //
 // A channel's samples come from two places. `hist` is what the database
 // returned for the current view, already reduced to about a bucket per
@@ -18,6 +23,27 @@ export interface Info {
   camera_url: string;
   session_control_url: string;
 }
+
+export interface LapInfo {
+  lap: number;
+  start_ms: number;
+  end_ms: number;
+  time_s: number | null;
+  kind: string;
+  clean: boolean;
+  driver: string | null;
+  stint: number | null;
+}
+
+export type Kind = "live" | "range" | "lap";
+export type Axis = "distance" | "time";
+
+export const DISTANCE_CHANNEL = "timing.distance";
+export const LAT_CHANNEL = "position.lat";
+export const LON_CHANNEL = "position.lon";
+const LAP_BASE_CHANNELS = [DISTANCE_CHANNEL, LAT_CHANNEL, LON_CHANNEL];
+// The history endpoint takes at most 32 channels in one request.
+const LAP_FETCH_CHANNELS = 24;
 
 const TAIL_START_CAPACITY = 4096;
 const TAIL_MAX = 240_000;
@@ -120,6 +146,123 @@ export class Series {
   }
 }
 
+interface Columns {
+  t: Float64Array<ArrayBuffer>;
+  avg: Float64Array<ArrayBuffer>;
+  min: Float64Array<ArrayBuffer>;
+  max: Float64Array<ArrayBuffer>;
+}
+
+function toColumns(body: { t: number[]; avg: number[]; min?: number[]; max?: number[] }, n = body.t.length): Columns {
+  const avg = Float64Array.from(body.avg.slice(0, n));
+  return {
+    t: Float64Array.from(body.t.slice(0, n)),
+    avg,
+    // Raw samples come without a spread: the minimum and maximum are the value.
+    min: body.min ? Float64Array.from(body.min.slice(0, n)) : avg,
+    max: body.max ? Float64Array.from(body.max.slice(0, n)) : avg,
+  };
+}
+
+/**
+ * One lap's samples, and their place on a lap axis.
+ *
+ * Samples are held against capture time, as fetched. A channel is put on the
+ * axis on demand: time into the lap is a subtraction, distance is read off
+ * the lap's own `timing.distance` at each sample's time. Changing the axis
+ * therefore fetches nothing.
+ */
+export class LapData {
+  readonly raw = new Map<string, Columns>();
+  readonly pending = new Set<string>();
+  private readonly mapped = new Map<string, Series>();
+  private distT = EMPTY;
+  private distD = EMPTY;
+
+  constructor(
+    readonly session: string,
+    readonly info: LapInfo,
+  ) {}
+
+  setColumns(name: string, columns: Columns): void {
+    this.raw.set(name, columns);
+    this.pending.delete(name);
+    if (name !== DISTANCE_CHANNEL) return;
+    // The first samples can still carry the previous lap's distance: start
+    // at the reset. After that, distance never runs backwards.
+    const n = columns.t.length;
+    let first = 0;
+    for (let i = 1; i < Math.min(n, 50); i++) if (columns.avg[i] < columns.avg[first]) first = i;
+    this.distT = columns.t.slice(first);
+    this.distD = columns.avg.slice(first);
+    for (let i = 1; i < this.distD.length; i++) {
+      if (this.distD[i] < this.distD[i - 1]) this.distD[i] = this.distD[i - 1];
+    }
+    this.mapped.clear();
+  }
+
+  /** Whether the lap can be drawn on this axis yet. */
+  ready(axis: Axis): boolean {
+    return axis === "time" || this.distT.length > 1;
+  }
+
+  /** The length of the lap on this axis: metres, or milliseconds. */
+  extent(axis: Axis): number {
+    if (axis === "time") return this.info.end_ms - this.info.start_ms;
+    return this.distD.length > 0 ? this.distD[this.distD.length - 1] : 0;
+  }
+
+  xOfT(t: number, axis: Axis): number {
+    if (axis === "time") return t - this.info.start_ms;
+    const n = this.distT.length;
+    if (n === 0) return NaN;
+    const i = upperBound(this.distT, n, t);
+    if (i === 0) return this.distD[0];
+    if (i === n) return this.distD[n - 1];
+    const t0 = this.distT[i - 1];
+    const fraction = (t - t0) / (this.distT[i] - t0);
+    return this.distD[i - 1] + fraction * (this.distD[i] - this.distD[i - 1]);
+  }
+
+  tOfX(x: number, axis: Axis): number {
+    if (axis === "time") return x + this.info.start_ms;
+    const n = this.distD.length;
+    if (n === 0) return NaN;
+    const i = lowerBound(this.distD, n, x);
+    if (i === 0) return this.distT[0];
+    if (i === n) return this.distT[n - 1];
+    const d0 = this.distD[i - 1];
+    const step = this.distD[i] - d0;
+    return this.distT[i - 1] + (step > 0 ? (x - d0) / step : 0) * (this.distT[i] - this.distT[i - 1]);
+  }
+
+  /** A channel on the axis, or null until its samples and the axis are here. */
+  series(name: string, axis: Axis, units: string): Series | null {
+    const key = `${axis}|${name}`;
+    let s = this.mapped.get(key);
+    if (s) return s;
+    const columns = this.raw.get(name);
+    if (!columns || !this.ready(axis)) return null;
+    s = new Series(name, units);
+    const x = new Float64Array(columns.t.length);
+    for (let i = 0; i < x.length; i++) x[i] = this.xOfT(columns.t[i], axis);
+    s.histT = x;
+    s.histAvg = columns.avg;
+    s.histMin = columns.min;
+    s.histMax = columns.max;
+    this.mapped.set(key, s);
+    return s;
+  }
+
+  /** The value in force at capture time `t`, straight from the samples. */
+  valueAtT(name: string, t: number): number {
+    const columns = this.raw.get(name);
+    if (!columns) return NaN;
+    const i = upperBound(columns.t, columns.t.length, t) - 1;
+    return i >= 0 ? columns.avg[i] : NaN;
+  }
+}
+
 function lowerBound(a: Float64Array, n: number, x: number): number {
   let lo = 0;
   let hi = n;
@@ -145,6 +288,7 @@ function upperBound(a: Float64Array, n: number, x: number): number {
 export type Mode = "live" | "replay" | "paused";
 
 export const MIN_SPAN_MS = 2_000;
+const MIN_SPAN_LAP = { distance: 20, time: 1_000 };
 export const MAX_SPAN_MS = 48 * 3600_000;
 const HISTORY_POINTS = 1600;
 const HISTORY_MARGIN = 0.25;
@@ -172,6 +316,12 @@ export class Store {
   follow = true;
   end = 0;
   cursor: number | null = null;
+
+  kind: Kind = "live";
+  axis: Axis = "distance";
+  /** The lap shown and its reference, in a "lap" view. */
+  laps: [LapData | null, LapData | null] = [null, null];
+  private fitWanted = false;
 
   mode: Mode = "live";
   rate = 1;
@@ -235,6 +385,7 @@ export class Store {
   /** The time the right-hand edge of a following chart shows. */
   clock(): number {
     let now: number;
+    if (this.kind !== "live") return this.wallNow();
     if (this.mode === "live") {
       now = this.wallNow();
     } else if (this.mode === "paused") {
@@ -255,19 +406,33 @@ export class Store {
     return this.follow ? this.clock() : this.end;
   }
 
+  /** The length of the lap shown, on the current axis; 0 while unknown. */
+  lapExtent(): number {
+    return this.laps[0]?.extent(this.axis) ?? 0;
+  }
+
   zoom(factor: number, anchor: number): void {
     const end = this.viewEnd();
-    const span = Math.min(Math.max(this.span * factor, MIN_SPAN_MS), MAX_SPAN_MS);
+    const lap = this.kind === "lap";
+    const least = lap ? MIN_SPAN_LAP[this.axis] : MIN_SPAN_MS;
+    const most = lap ? Math.max(this.lapExtent(), least) : MAX_SPAN_MS;
+    const span = Math.min(Math.max(this.span * factor, least), most);
     if (!this.follow) {
-      // Keep the time under the pointer where it is.
+      // Keep the place under the pointer where it is.
       const fraction = (end - anchor) / this.span;
       this.end = anchor + fraction * span;
     }
     this.span = span;
+    this.clampView();
   }
 
-  pan(deltaMs: number): void {
-    const end = this.viewEnd() + deltaMs;
+  pan(delta: number): void {
+    const end = this.viewEnd() + delta;
+    if (this.kind !== "live") {
+      this.end = end;
+      this.clampView();
+      return;
+    }
     const now = this.clock();
     if (end >= now) {
       this.follow = true;
@@ -275,6 +440,29 @@ export class Store {
       this.follow = false;
       this.end = end;
     }
+  }
+
+  private clampView(): void {
+    if (this.kind === "range") {
+      this.end = Math.min(this.end, this.wallNow());
+    } else if (this.kind === "lap") {
+      const extent = this.lapExtent();
+      if (extent <= 0) return;
+      this.span = Math.min(this.span, extent);
+      this.end = Math.min(Math.max(this.end, this.span), extent);
+    }
+  }
+
+  /** Show the whole lap. */
+  fit(): void {
+    const extent = this.lapExtent();
+    if (extent <= 0) {
+      this.fitWanted = true;
+      return;
+    }
+    this.fitWanted = false;
+    this.span = extent;
+    this.end = extent;
   }
 
   // ---- mode ---------------------------------------------------------------
@@ -291,12 +479,72 @@ export class Store {
   }
 
   goLive(): void {
+    this.kind = "live";
     this.mode = "live";
     this.rate = 1;
     this.reset();
   }
 
+  /** A fixed stretch of time: no feed, history only. */
+  showRange(from: number, to: number): void {
+    this.kind = "range";
+    this.mode = "live";
+    this.rate = 1;
+    this.reset();
+    this.follow = false;
+    this.span = Math.min(Math.max(to - from, MIN_SPAN_MS), MAX_SPAN_MS);
+    this.end = to;
+    this.clampView();
+  }
+
+  /** One lap, and optionally a reference lap, on a lap axis. */
+  showLaps(session: string, lap: LapInfo | null, reference: LapInfo | null, axis: Axis): void {
+    if (this.kind !== "lap") {
+      this.kind = "lap";
+      this.mode = "live";
+      this.rate = 1;
+      this.reset();
+      this.follow = false;
+      this.fitWanted = true;
+    }
+    const held = this.laps;
+    const find = (info: LapInfo | null) =>
+      info
+        ? (held.find((l) => l && l.session === session && l.info.lap === info.lap) ?? new LapData(session, info))
+        : null;
+    const main = find(lap);
+    if (main !== held[0]) this.fitWanted = true;
+    this.laps = [main, find(reference)];
+    this.axis = axis;
+    this.cursor = null;
+    if (this.fitWanted) this.fit();
+  }
+
+  /** Change the lap axis, keeping the same stretch of the lap in view. */
+  setAxis(axis: Axis): void {
+    if (axis === this.axis) return;
+    const lap = this.laps[0];
+    const from = this.axis;
+    this.axis = axis;
+    this.cursor = null;
+    if (!lap || !lap.ready(from) || !lap.ready(axis) || this.fitWanted) {
+      this.fit();
+      return;
+    }
+    const start = lap.xOfT(lap.tOfX(this.end - this.span, from), axis);
+    const end = lap.xOfT(lap.tOfX(this.end, from), axis);
+    this.span = Math.max(end - start, MIN_SPAN_LAP[axis]);
+    this.end = end;
+    this.clampView();
+  }
+
+  /** A channel of the lap shown (0) or of the reference lap (1). */
+  lapSeries(name: string, which: 0 | 1): Series | null {
+    return this.laps[which]?.series(name, this.axis, this.units.get(name) ?? "") ?? null;
+  }
+
   startReplay(fromMs: number, rate: number, keep = false): void {
+    this.kind = "live";
     this.mode = "replay";
     this.rate = rate;
     this.replayFrom = fromMs;
@@ -335,6 +583,10 @@ export class Store {
 
   /** Called every frame: fetch history when what is held no longer fits the view. */
   ensureHistory(): void {
+    if (this.kind === "lap") {
+      this.ensureLaps();
+      return;
+    }
     if (this.fetching || this.series.size === 0) return;
     const now = performance.now();
     if (now - this.lastFetchStart < 250) return;
@@ -357,7 +609,7 @@ export class Store {
         (this.follow && now - f.at > (f.count <= 1 ? 5_000 : 60_000));
     }
     if (!stale) return;
-    const settle = this.mode === "live" ? LIVE_SETTLE_MS : 0;
+    const settle = this.kind === "range" || this.mode === "live" ? LIVE_SETTLE_MS : 0;
     const newest = this.clock() - settle;
     const to = this.follow ? newest : Math.min(end + this.span * HISTORY_MARGIN, newest);
     const from = start - this.span * HISTORY_MARGIN;
@@ -388,10 +640,11 @@ export class Store {
         if (!s || !columns) continue;
         let n = columns.t.length;
         while (n > 0 && columns.t[n - 1] >= boundary) n--;
-        s.histT = Float64Array.from(columns.t.slice(0, n));
-        s.histAvg = Float64Array.from(columns.avg.slice(0, n));
-        s.histMin = Float64Array.from(columns.min.slice(0, n));
-        s.histMax = Float64Array.from(columns.max.slice(0, n));
+        const kept = toColumns(columns, n);
+        s.histT = kept.t;
+        s.histAvg = kept.avg;
+        s.histMin = kept.min;
+        s.histMax = kept.max;
         s.bucketMs = bucket;
         s.trimTailBefore(boundary);
       }
@@ -404,6 +657,39 @@ export class Store {
       console.warn(error);
     } finally {
       this.fetching = false;
+    }
+  }
+
+  // ---- laps ---------------------------------------------------------------
+
+  /** Called every frame in a lap view: fetch what the laps shown still lack. */
+  private ensureLaps(): void {
+    for (const lap of this.laps) {
+      if (!lap || lap.pending.size > 0) continue;
+      const missing = [...LAP_BASE_CHANNELS, ...this.activeChannels()].filter((name) => !lap.raw.has(name));
+      if (missing.length > 0) void this.fetchLap(lap, [...new Set(missing)].slice(0, LAP_FETCH_CHANNELS));
+    }
+    if (this.fitWanted) this.fit();
+  }
+
+  private async fetchLap(lap: LapData, names: string[]): Promise<void> {
+    for (const name of names) lap.pending.add(name);
+    try {
+      const { start_ms, end_ms } = lap.info;
+      const query = `channels=${encodeURIComponent(names.join(","))}&from=${start_ms}&to=${end_ms}&detail=1`;
+      const response = await fetch(`/api/history?${query}`);
+      if (!response.ok) throw new Error(`history ${response.status}`);
+      const body = await response.json();
+      for (const name of names) lap.setColumns(name, toColumns(body.series[name] ?? { t: [], avg: [] }));
+      const bucket: number = body.bucket_ms;
+      if (lap === this.laps[0]) this.historyNote = bucket ? `lap in ${formatBucket(bucket)} buckets` : "every sample";
+    } catch (error) {
+      this.historyNote = "history unavailable";
+      console.warn(error);
+      // Ask again, but not on every frame.
+      setTimeout(() => {
+        for (const name of names) lap.pending.delete(name);
+      }, 3_000);
     }
   }
 }

@@ -63,7 +63,8 @@ export class Feed {
   /** Tell the server what the store's mode now is. */
   sendMode(): void {
     const store = this.store;
-    if (store.mode === "live") this.send({ op: "live" });
+    if (store.kind !== "live") this.send({ op: "stop" });
+    else if (store.mode === "live") this.send({ op: "live" });
     else if (store.mode === "replay") this.send({ op: "replay", from_ms: store.clock(), rate: store.rate });
     else this.send({ op: "stop" });
   }

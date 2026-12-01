@@ -45,13 +45,121 @@ select {
   background: var(--surface-raised);
 }
 
-#toolbar .title {
+#sheets {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  padding: 0 10px;
+  min-height: 32px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+
+#sheets .title {
+  align-self: center;
   font-weight: 600;
 }
 
-#toolbar .title span {
+#sheets .title span {
   color: var(--text-secondary);
   font-weight: 400;
+}
+
+.group[hidden] {
+  display: none;
+}
+
+.group.panels {
+  margin-left: auto;
+}
+
+.group.segmented {
+  gap: 0;
+}
+
+#toolbar .group.segmented button {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+#toolbar .group.segmented button:first-child {
+  margin-left: 0;
+  border-radius: 5px 0 0 5px;
+}
+
+#toolbar .group.segmented button:last-child {
+  border-radius: 0 5px 5px 0;
+}
+
+#toolbar .group.segmented button.on {
+  position: relative;
+}
+
+.tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-bottom: 2px solid transparent;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab.on {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.tab input {
+  width: 140px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.tab-remove,
+.tab-add {
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.tab-remove {
+  padding: 0 2px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.tab-remove.asking {
+  font-size: inherit;
+  color: var(--warning);
+}
+
+.tab-add {
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.tab-remove:hover,
+.tab-add:hover {
+  color: var(--text);
 }
 
 .group {
@@ -90,6 +198,7 @@ select {
 
 .status {
   margin-left: auto;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -165,6 +274,7 @@ select {
 
 .chip-value {
   min-width: 68px;
+  white-space: nowrap;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -275,4 +385,38 @@ select {
 
 .group-action:hover {
   color: var(--text);
+}
+
+/* ---- track map panel ---- */
+
+.map {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+  color: var(--text);
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+.map canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  cursor: crosshair;
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  min-height: 28px;
+  padding: 6px 10px 0;
+  color: var(--text-secondary);
+}
+
+.map-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }

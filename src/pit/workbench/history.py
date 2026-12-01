@@ -30,6 +30,8 @@ SOURCE_RAW = "raw"
 # Below this bucket width a 100 Hz channel has at most one sample per
 # bucket, and bucketing only costs time.
 _RAW_BUCKET_FLOOR_MS = 20.0
+# The shortest interval between two samples of one channel (100 Hz).
+_FASTEST_SAMPLE_MS = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,25 @@ def plan(from_ms: float, to_ms: float, points: int) -> HistoryPlan:
     if bucket_ms >= _RAW_BUCKET_FLOOR_MS:
         return HistoryPlan(SOURCE_RAW_BUCKETED, float(math.ceil(bucket_ms)))
     return HistoryPlan(SOURCE_RAW, 0.0)
+
+
+def plan_detail(from_ms: float, to_ms: float, channels: int) -> HistoryPlan:
+    """The finest plan whose answer stays under the raw row limit.
+
+    Used for one lap, where the page maps every sample to a distance: raw
+    samples when the lap is short enough, otherwise the narrowest buckets
+    that keep the whole answer within `RAW_ROW_LIMIT` rows.
+    """
+    if to_ms <= from_ms:
+        raise ValueError("history range is empty")
+    if channels < 1:
+        raise ValueError("name at least one channel")
+    per_channel = RAW_ROW_LIMIT * 0.75 / channels
+    duration_ms = to_ms - from_ms
+    if duration_ms / _FASTEST_SAMPLE_MS <= per_channel:
+        return HistoryPlan(SOURCE_RAW, 0.0)
+    bucket_ms = max(math.ceil(duration_ms / per_channel), _RAW_BUCKET_FLOOR_MS)
+    return HistoryPlan(SOURCE_RAW_BUCKETED, float(bucket_ms))
 
 
 _AGGREGATE_SQL = """
@@ -126,9 +147,15 @@ def parameters(
 
 
 def shape(chosen: HistoryPlan, channels: list[str], rows: list[tuple]) -> dict[str, object]:
-    """Rows in channel, time order as the per-channel arrays the page reads."""
+    """Rows in channel, time order as the per-channel arrays the page reads.
+
+    Raw samples carry no ``min`` and ``max``: both equal ``avg``, and the
+    page reads them so.
+    """
+    spread = chosen.source != SOURCE_RAW
+    names = ("t", "avg", "min", "max") if spread else ("t", "avg")
     series: dict[str, dict[str, list[float]]] = {
-        name: {"t": [], "avg": [], "min": [], "max": []} for name in channels
+        name: {column: [] for column in names} for name in channels
     }
     for channel, t, avg, low, high in rows:
         columns = series.get(channel)
@@ -136,6 +163,7 @@ def shape(chosen: HistoryPlan, channels: list[str], rows: list[tuple]) -> dict[s
             continue
         columns["t"].append(t)
         columns["avg"].append(avg)
-        columns["min"].append(low)
-        columns["max"].append(high)
+        if spread:
+            columns["min"].append(low)
+            columns["max"].append(high)
     return {"source": chosen.source, "bucket_ms": chosen.bucket_ms, "series": series}

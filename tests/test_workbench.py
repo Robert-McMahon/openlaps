@@ -49,6 +49,31 @@ def test_history_shape_groups_rows_by_channel_and_keeps_asked_for_empties():
     assert body["series"]["car.map"]["t"] == []
 
 
+def test_history_shape_sends_raw_samples_without_a_spread():
+    chosen = history.HistoryPlan(history.SOURCE_RAW, 0.0)
+    body = history.shape(chosen, ["car.rpm"], [("car.rpm", 1000.0, 3000.0, 3000.0, 3000.0)])
+    assert body["series"]["car.rpm"] == {"t": [1000.0], "avg": [3000.0]}
+
+
+def test_lap_detail_is_every_sample_for_an_ordinary_lap():
+    chosen = history.plan_detail(0, 90_000, 24)
+    assert chosen == history.HistoryPlan(history.SOURCE_RAW, 0.0)
+
+
+def test_lap_detail_buckets_a_long_lap_to_stay_under_the_row_limit():
+    # A half-hour lap under a red flag, at up to 100 Hz on 24 channels.
+    span_ms = 30 * 60_000
+    chosen = history.plan_detail(0, span_ms, 24)
+    assert chosen.source == history.SOURCE_RAW_BUCKETED
+    assert chosen.bucket_ms >= 20.0
+    assert span_ms / chosen.bucket_ms * 24 <= history.RAW_ROW_LIMIT
+
+
+def test_lap_detail_rejects_an_empty_range():
+    with pytest.raises(ValueError):
+        history.plan_detail(10, 10, 3)
+
+
 def _registry() -> pb.ChannelRegistry:
     registry = pb.ChannelRegistry(registry_seq=7)
     registry.channels.add(id=1, name="car.rpm", type=pb.ValueType.UINT)

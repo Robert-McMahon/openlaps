@@ -1,17 +1,20 @@
-// A trace panel: channels against time, one lane per unit so every lane has
-// a single y axis. All trace panels share the store's time view and cursor.
+// A trace panel: channels against the worksheet's axis (time, or distance or
+// time into a lap), one lane per unit so every lane has a single y axis. All
+// trace panels share the store's view and cursor. In a lap view the
+// reference lap is drawn behind the lap in a dimmed version of the same hue.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { HOLD_MS, type Series, type Store } from "./store";
 
 // Categorical slots in fixed order, stepped for the dark surface.
-const SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"];
+export const SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"];
 const GRID = "#2c2c2c";
 const AXIS_TEXT = "#9c9c9c";
 const CURSOR = "#bdbdbd";
 const GUTTER = 54;
 const AXIS_HEIGHT = 20;
 const LANE_GAP = 8;
+const REFERENCE_ALPHA = 0.42;
 
 interface Entry {
   name: string;
@@ -205,7 +208,8 @@ export class TracePanel implements IContentRenderer {
       canvas.releasePointerCapture(event.pointerId);
     });
     canvas.addEventListener("dblclick", () => {
-      this.store.follow = true;
+      if (this.store.kind === "live") this.store.follow = true;
+      else if (this.store.kind === "lap") this.store.fit();
     });
     canvas.addEventListener(
       "wheel",
@@ -240,7 +244,10 @@ export class TracePanel implements IContentRenderer {
     const end = store.viewEnd();
     const span = store.span;
     const start = end - span;
-    const clock = store.clock();
+    const lapView = store.kind === "lap";
+    // A lap has an end of its own: nothing is held on towards "now".
+    const clock = lapView ? -Infinity : store.clock();
+    const main = (entry: Entry) => (lapView ? store.lapSeries(entry.name, 0) : entry.series);
     const plotW = width - GUTTER;
     const plotH = height - AXIS_HEIGHT;
     const xOf = (t: number) => GUTTER + ((t - start) / span) * plotW;
@@ -256,7 +263,11 @@ export class TracePanel implements IContentRenderer {
     const count = Math.max(lanes.size, 1);
     const laneH = (plotH - LANE_GAP * (count - 1)) / count;
 
-    const ticks = timeTicks(start, end, plotW);
+    const ticks = !lapView
+      ? timeTicks(start, end, plotW)
+      : store.axis === "distance"
+        ? distanceTicks(start, end, plotW)
+        : lapTimeTicks(start, end, plotW);
     ctx.strokeStyle = GRID;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -278,11 +289,13 @@ export class TracePanel implements IContentRenderer {
       // Scale to what is visible, on round numbers so the axis holds still.
       let lo = Infinity;
       let hi = -Infinity;
+      const widen = (_t: number, low: number, high: number) => {
+        if (low < lo) lo = low;
+        if (high > hi) hi = high;
+      };
       for (const entry of entries) {
-        entry.series.forRange(start, end, (_t, low, high) => {
-          if (low < lo) lo = low;
-          if (high > hi) hi = high;
-        });
+        main(entry)?.forRange(start, end, widen);
+        if (lapView) store.lapSeries(entry.name, 1)?.forRange(start, end, widen);
       }
       const scale = niceScale(lo, hi, laneH);
       const yOf = (v: number) => top + laneH - ((v - scale.min) / (scale.max - scale.min)) * laneH;
@@ -315,9 +328,21 @@ export class TracePanel implements IContentRenderer {
       const thickness = Math.max(Math.round(1.5 * dpr), 1);
       const xDevice = (t: number) => Math.round(xOf(t) * dpr);
       const yDevice = (v: number) => Math.round(yOf(v) * dpr - thickness / 2);
+      if (lapView) {
+        ctx.globalAlpha = REFERENCE_ALPHA;
+        for (const entry of entries) {
+          const reference = store.lapSeries(entry.name, 1);
+          if (!reference) continue;
+          ctx.fillStyle = SLOTS[entry.slot];
+          fillSeries(ctx, reference, start, end, clock, xDevice, yDevice, thickness);
+        }
+        ctx.globalAlpha = 1;
+      }
       for (const entry of entries) {
+        const series = main(entry);
+        if (!series) continue;
         ctx.fillStyle = SLOTS[entry.slot];
-        fillSeries(ctx, entry.series, start, end, clock, xDevice, yDevice, thickness);
+        fillSeries(ctx, series, start, end, clock, xDevice, yDevice, thickness);
       }
       ctx.restore();
     }
@@ -332,7 +357,11 @@ export class TracePanel implements IContentRenderer {
       ctx.moveTo(x, 0);
       ctx.lineTo(x, plotH);
       ctx.stroke();
-      const text = formatClock(cursor, true, span < 30_000);
+      const text = !lapView
+        ? formatClock(cursor, true, span < 30_000)
+        : store.axis === "distance"
+          ? `${cursor.toFixed(0)} m`
+          : formatLapTime(cursor, 2);
       const w = ctx.measureText(text).width + 10;
       const left = Math.min(Math.max(x - w / 2, GUTTER), width - w);
       ctx.fillStyle = "#3a3a3a";
@@ -347,10 +376,15 @@ export class TracePanel implements IContentRenderer {
     const now = performance.now();
     if (now - this.lastLegend > 80) {
       this.lastLegend = now;
-      const at = cursor ?? Math.min(end, clock);
+      const at = cursor ?? (lapView ? NaN : Math.min(end, clock));
       for (const entry of this.entries) {
-        const v = entry.series.valueAt(at);
-        const text = Number.isNaN(v) ? "–" : `${formatValue(v)} ${entry.series.units}`;
+        const v = main(entry)?.valueAt(at) ?? NaN;
+        let text = Number.isNaN(v) ? "–" : `${formatValue(v)} ${entry.series.units}`;
+        if (lapView && store.laps[1]) {
+          // The reference lap's value at the same place, after the lap's own.
+          const r = store.lapSeries(entry.name, 1)?.valueAt(at) ?? NaN;
+          text += ` · ref ${Number.isNaN(r) ? "–" : formatValue(r)}`;
+        }
         if (entry.value.textContent !== text) entry.value.textContent = text;
       }
     }
@@ -434,6 +468,34 @@ function timeTicks(start: number, end: number, width: number): { at: number[]; l
   const at: number[] = [];
   for (let t = Math.ceil((start - offset) / step) * step + offset; t <= end; t += step) at.push(t);
   return { at, label: (t) => formatClock(t, step < 60_000, step < 1_000) };
+}
+
+const DISTANCE_STEPS = [5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000];
+
+function distanceTicks(start: number, end: number, width: number): { at: number[]; label: (x: number) => string } {
+  const wanted = (end - start) / Math.max(width / 90, 2);
+  const step = DISTANCE_STEPS.find((s) => s >= wanted) ?? DISTANCE_STEPS[DISTANCE_STEPS.length - 1];
+  const at: number[] = [];
+  for (let x = Math.ceil(start / step) * step; x <= end; x += step) at.push(x);
+  return { at, label: (x) => `${x} m` };
+}
+
+function lapTimeTicks(start: number, end: number, width: number): { at: number[]; label: (x: number) => string } {
+  const wanted = (end - start) / Math.max(width / 90, 2);
+  const step = TIME_STEPS.find((s) => s >= wanted) ?? TIME_STEPS[TIME_STEPS.length - 1];
+  const at: number[] = [];
+  for (let x = Math.ceil(start / step) * step; x <= end; x += step) at.push(x);
+  return { at, label: (x) => formatLapTime(x, step < 1_000 ? 1 : 0) };
+}
+
+/** Milliseconds as a lap time: 1:24.40. */
+export function formatLapTime(ms: number, decimals: number): string {
+  const sign = ms < 0 ? "-" : "";
+  const total = Math.abs(ms) / 1000;
+  const minutes = Math.floor(total / 60);
+  const seconds = total - minutes * 60;
+  const text = seconds.toFixed(decimals).padStart(decimals ? decimals + 3 : 2, "0");
+  return `${sign}${minutes}:${text}`;
 }
 
 function formatClock(t: number, seconds: boolean, tenths = false): string {

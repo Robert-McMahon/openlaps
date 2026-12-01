@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "name": "Default",
+  "active": "live",
+  "sheets": [
+    {
+      "id": "live",
+      "name": "Live",
+      "preset": "live",
+      "view": { "kind": "live", "span": 60000 },
+      "layout": null
+    },
+    {
+      "id": "lap-review",
+      "name": "Lap review",
+      "preset": "lap",
+      "view": { "kind": "lap", "session": "", "lap": null, "ref": "fastest", "axis": "distance" },
+      "layout": null
+    }
+  ]
+}

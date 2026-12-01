@@ -420,3 +420,48 @@ select {
   align-items: center;
   gap: 6px;
 }
+
+/* ---- workbook bar ---- */
+
+.workbook {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.workbook button,
+.workbook select,
+.workbook input {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+}
+
+.workbook select {
+  max-width: 220px;
+}
+
+.workbook button {
+  cursor: pointer;
+}
+
+.workbook button:disabled {
+  color: #6b6b6b;
+  cursor: default;
+}
+
+.workbook button.on {
+  border-color: var(--accent);
+  background: #1d3552;
+}
+
+.workbook button.asking {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.workbook input[hidden] {
+  display: none;
+}

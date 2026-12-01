@@ -3,6 +3,9 @@
 - ``GET /`` and the built front end (``web/``, built into ``static/``).
 - ``GET /api/info``, ``/api/channels``, ``/api/history``, ``/api/sessions``,
   ``/api/laps``: JSON.
+- ``GET /api/workbooks`` and ``/api/workbooks/<id>``: the saved sets of
+  worksheets (`pit.workbench.workbooks`). They are saved and deleted over
+  the WebSocket, because this server's HTTP side reads no request bodies.
 - ``/ws``: the sample feed. A page says which channels it shows and whether
   it wants them live or replayed from a past time; samples come back as the
   binary frames `pit.workbench.feed` describes.
@@ -14,8 +17,9 @@ releases them against their own capture times, in the same frames, so the
 page cannot tell the two apart. History comes from TimescaleDB through
 `pit.workbench.history`.
 
-Nothing here writes: the database session is read-only and the stream
-consumer is ephemeral and unacknowledged.
+Nothing here writes telemetry: the database session is read-only and the
+stream consumer is ephemeral and unacknowledged. The only files written are
+the workbooks, in the service's data directory.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ from pit.registry_cache import (
 )
 from pit.workbench import history
 from pit.workbench.feed import ChannelTables, ReplayPacer, append_samples
+from pit.workbench.workbooks import WorkbookError, WorkbookStore
 
 logger = logging.getLogger(__name__)
 # One line per HTTP request and per connection is too much at INFO.
@@ -115,6 +120,7 @@ class WorkbenchSettings:
     host: str
     port: int
     static_dir: Path
+    data_dir: Path
     camera_url: str
     session_control_url: str
 
@@ -133,6 +139,10 @@ class WorkbenchSettings:
         static_dir = Path(
             env.get("OPENLAPS_WORKBENCH_STATIC", "").strip() or Path(__file__).parent / "static"
         )
+        data_dir = Path(
+            env.get("OPENLAPS_WORKBENCH_DATA", "").strip()
+            or Path.home() / ".local" / "share" / "openlaps" / "workbench"
+        )
         return cls(
             nats_url=env.get("OPENLAPS_NATS_URL", "nats://127.0.0.1:4222").strip(),
             nats_creds_path=env.get("OPENLAPS_NATS_CREDS", "").strip() or None,
@@ -142,6 +152,7 @@ class WorkbenchSettings:
             host=env.get("OPENLAPS_WORKBENCH_HOST", "0.0.0.0").strip(),
             port=port,
             static_dir=static_dir,
+            data_dir=data_dir,
             # `{host}` is replaced by the page with the host it was loaded
             # from, so the same setting works on the pit box and on a laptop.
             camera_url=env.get(
@@ -161,6 +172,7 @@ class Workbench:
         self.settings = settings
         self.cache = RegistryCache()
         self.tables = ChannelTables(self.cache)
+        self.workbooks = WorkbookStore(settings.data_dir)
         self.nc: NatsClient | None = None
         self.js: JetStreamContext | None = None
         self.pool: AsyncConnectionPool | None = None
@@ -200,7 +212,8 @@ class Workbench:
                 settings.port,
                 process_request=self._http,
                 compression=None,
-                max_size=1 << 16,
+                # A saved workbook arrives as one message.
+                max_size=1 << 20,
             ):
                 logger.info(
                     "workbench: serving %s on %s:%d (vehicle %s, stream %s)",
@@ -296,6 +309,10 @@ class Workbench:
                 return await self._sessions()
             if url.path == "/api/laps":
                 return await self._laps(parse_qs(url.query))
+            if url.path == "/api/workbooks":
+                return _json({"workbooks": self.workbooks.list()})
+            if url.path.startswith("/api/workbooks/"):
+                return self._workbook(url.path.removeprefix("/api/workbooks/"))
             if url.path.startswith("/api/"):
                 return _json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             return self._static(url.path)
@@ -413,6 +430,15 @@ class Workbench:
             }
         )
 
+    def _workbook(self, workbook_id: str) -> Response:
+        try:
+            document = self.workbooks.load(workbook_id)
+        except WorkbookError as exc:
+            return _json({"error": f"bad request: {exc}"}, HTTPStatus.BAD_REQUEST)
+        if document is None:
+            return _json({"error": "no such workbook"}, HTTPStatus.NOT_FOUND)
+        return _json(document)
+
     def _static(self, path: str) -> Response:
         root = self.settings.static_dir.resolve()
         relative = path.lstrip("/") or "index.html"
@@ -491,11 +517,30 @@ class _Session:
                 raise ValueError(f"rate must be one of {_REPLAY_RATES}")
             from_ms = float(request["from_ms"])
             await self._start(self._run_replay(from_ms, rate), "replay", rate)
+        elif op in ("workbook.save", "workbook.delete"):
+            await self._workbook(op, request)
         elif op == "stop":
             await self._stop_feed()
             self.mode = "stopped"
         else:
             raise ValueError(f"unknown op {op!r}")
+
+    async def _workbook(self, op: str, request: dict) -> None:
+        """Save or delete a workbook, and answer under the request's ``ref``."""
+        store = self.workbench.workbooks
+        reply: dict[str, object] = {"type": "reply", "ref": request.get("ref"), "ok": True}
+        try:
+            workbook_id = str(request["id"])
+            if op == "workbook.save":
+                store.save(workbook_id, request.get("document"))
+            else:
+                store.delete(workbook_id)
+        except WorkbookError as exc:
+            reply.update(ok=False, error=str(exc))
+        except OSError as exc:
+            logger.warning("workbench: %s failed: %s", op, exc)
+            reply.update(ok=False, error="the pit could not write the workbook")
+        await self._send(reply)
 
     async def _start(self, feed: object, mode: str, rate: float) -> None:
         await self._stop_feed()

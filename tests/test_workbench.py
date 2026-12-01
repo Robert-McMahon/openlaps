@@ -10,6 +10,7 @@ from core.pb import telemetry_pb2 as pb
 from pit.registry_cache import RegistryCache
 from pit.workbench import history
 from pit.workbench.feed import ChannelTables, ReplayPacer, append_samples
+from pit.workbench.workbooks import WorkbookError, WorkbookStore
 
 
 @pytest.mark.parametrize(
@@ -121,3 +122,63 @@ def test_replay_pacer_skips_a_silence_and_does_not_race_after_falling_behind():
     # The host stalled for five seconds: resume from here, not five seconds late.
     assert pacer.delay(3_612_000.0, now_mono=8.0) == 0.0
     assert pacer.delay(3_612_500.0, now_mono=8.0) == pytest.approx(0.5)
+
+
+def _workbook(name: str = "Race engineer") -> dict:
+    return {"name": name, "active": "a", "sheets": [{"id": "a", "name": "Live"}]}
+
+
+def test_shipped_default_workbook_is_listed_first_and_read_only(tmp_path):
+    store = WorkbookStore(tmp_path)
+    store.save("zebra", _workbook("Zebra"))
+    listed = store.list()
+    assert listed[0] == {"id": "default", "name": "Default", "readonly": True}
+    assert listed[1] == {"id": "zebra", "name": "Zebra", "readonly": False}
+    default = store.load("default")
+    assert default is not None and default["readonly"] is True and default["sheets"]
+
+
+def test_workbook_round_trips_and_can_be_deleted(tmp_path):
+    store = WorkbookStore(tmp_path / "not-made-yet")
+    store.save("race-engineer", _workbook())
+    loaded = store.load("race-engineer")
+    assert loaded is not None
+    assert (loaded["name"], loaded["readonly"], loaded["sheets"]) == (
+        "Race engineer",
+        False,
+        [{"id": "a", "name": "Live"}],
+    )
+    store.delete("race-engineer")
+    assert store.load("race-engineer") is None
+
+
+@pytest.mark.parametrize("workbook_id", ["../escape", "Upper", "", "a" * 65, "a/b"])
+def test_workbook_ids_that_could_leave_the_directory_are_refused(tmp_path, workbook_id):
+    store = WorkbookStore(tmp_path)
+    with pytest.raises(WorkbookError):
+        store.save(workbook_id, _workbook())
+    with pytest.raises(WorkbookError):
+        store.load(workbook_id)
+
+
+def test_shipped_workbooks_cannot_be_changed_or_deleted(tmp_path):
+    store = WorkbookStore(tmp_path)
+    with pytest.raises(WorkbookError):
+        store.save("default", _workbook())
+    with pytest.raises(WorkbookError):
+        store.delete("default")
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        [],
+        {"name": "", "sheets": [{"id": "a"}]},
+        {"name": "No sheets", "sheets": []},
+        {"name": "Bad sheet", "sheets": [{"name": "no id"}]},
+        {"name": "Huge", "sheets": [{"id": "a", "layout": "x" * 600_000}]},
+    ],
+)
+def test_malformed_workbooks_are_refused(tmp_path, document):
+    with pytest.raises(WorkbookError):
+        WorkbookStore(tmp_path).save("mine", document)

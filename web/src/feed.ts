@@ -18,6 +18,8 @@ export class Feed {
   status: FeedStatus = { connected: false, epoch_ms: 0, server_ms: 0, dropped: 0, error: "" };
   private socket: WebSocket | null = null;
   private names: string[] = [];
+  private nextRef = 1;
+  private readonly waiting = new Map<number, (reply: { ok: boolean; error?: string }) => void>();
 
   constructor(private readonly store: Store) {
     store.onChannelsChanged = () => this.sendChannels();
@@ -44,16 +46,35 @@ export class Feed {
       if (message.type === "channels") this.names = message.channels;
       else if (message.type === "status") Object.assign(this.status, message);
       else if (message.type === "error") this.status.error = message.message;
+      else if (message.type === "reply") {
+        this.waiting.get(message.ref)?.(message);
+        this.waiting.delete(message.ref);
+      }
     };
     socket.onclose = () => {
       this.status.connected = false;
       this.socket = null;
+      for (const answer of this.waiting.values()) answer({ ok: false, error: "the connection to the pit dropped" });
+      this.waiting.clear();
       setTimeout(() => this.open(), 1000);
     };
   }
 
   private send(value: object): void {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(value));
+  }
+
+  /** Ask the server to do something and wait for its answer; rejects with the reason. */
+  request(value: object): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.socket?.readyState !== WebSocket.OPEN) {
+        reject(new Error("not connected to the pit"));
+        return;
+      }
+      const ref = this.nextRef++;
+      this.waiting.set(ref, (reply) => (reply.ok ? resolve() : reject(new Error(reply.error ?? "refused"))));
+      this.send({ ...value, ref });
+    });
   }
 
   private sendChannels(): void {

@@ -505,6 +505,7 @@ export class Store {
     for (const s of this.series.values()) s.clear();
     this.epoch++;
     this.fetched = null;
+    this.historyNote = "";
     this.followFetches = 0;
     this.lastSampleT = 0;
     this.shown = 0;

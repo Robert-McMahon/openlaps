@@ -2,8 +2,9 @@
 // and a docking area of panels.
 //
 // A worksheet is a docked layout plus the view its panels share: live, a
-// fixed time range, or one lap. The set of worksheets is the workbook, kept
-// in this browser's local storage.
+// fixed time range, or one lap. The set of worksheets is a workbook. Workbooks
+// are saved on the pit, so every screen can open the same ones; changes stay
+// in this tab until "Save".
 
 import {
   createDockview,
@@ -20,7 +21,13 @@ import { MapPanel, mapPanels } from "./map";
 import { Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
 
-const WORKBOOK_KEY = "openlaps.workbench.workbook.v1";
+// Which workbook this browser opened last.
+const OPEN_KEY = "openlaps.workbench.open.v1";
+// Unsaved changes to a workbook, per tab, so a reload does not lose them.
+const DRAFT_KEY = "openlaps.workbench.draft.v1.";
+// Where worksheets were kept before workbooks were saved on the pit.
+const LEGACY_KEY = "openlaps.workbench.workbook.v1";
+const DEFAULT_WORKBOOK = "default";
 const REPLAY_KEY = "openlaps.workbench.replay.v1";
 const LAPS_FRESH_MS = 15_000;
 const SPANS: [string, number][] = [
@@ -47,8 +54,17 @@ interface Sheet {
 }
 
 interface Workbook {
+  id: string;
+  name: string;
+  readonly: boolean;
   sheets: Sheet[];
   active: string;
+}
+
+interface WorkbookEntry {
+  id: string;
+  name: string;
+  readonly: boolean;
 }
 
 interface SessionInfo {
@@ -95,26 +111,53 @@ function newId(): string {
   return `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 }
 
-function defaultWorkbook(): Workbook {
-  const live: Sheet = { id: newId(), name: "Live", preset: "live", view: { kind: "live", span: 60_000 }, layout: null };
-  const lap: Sheet = {
-    id: newId(),
-    name: "Lap review",
-    preset: "lap",
-    view: { kind: "lap", session: "", lap: null, ref: "fastest", axis: "distance" },
-    layout: null,
-  };
-  return { sheets: [live, lap], active: live.id };
+/**
+ * What makes a worksheet "changed" for the unsaved-changes marker: its name,
+ * its panels and how they are arranged, and the kind of view. Panel sizes
+ * and where the view happens to be scrolled are saved, but do not count as
+ * a change: they differ between screens.
+ */
+function sheetSignature(sheet: Sheet): string {
+  const view =
+    sheet.view.kind === "live"
+      ? { kind: "live", span: sheet.view.span }
+      : sheet.view.kind === "lap"
+        ? { kind: "lap", axis: sheet.view.axis }
+        : { kind: "range" };
+  // Keys sorted, because a layout read back lists its panels in another order.
+  const layout = JSON.stringify(sheet.layout ?? null, (key, value) => {
+    if (key === "size" || key === "width" || key === "height" || key === "activeGroup" || key === "activeView") {
+      return undefined;
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.entries(value as object).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+    return value;
+  });
+  return JSON.stringify({ id: sheet.id, name: sheet.name, view, layout });
 }
 
-function loadWorkbook(): Workbook {
+function slug(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return `${base || "workbook"}-${Math.floor(Math.random() * 46656).toString(36)}`;
+}
+
+async function fetchWorkbook(id: string): Promise<Workbook | null> {
   try {
-    const saved = JSON.parse(localStorage.getItem(WORKBOOK_KEY) ?? "null") as Workbook | null;
-    if (saved && saved.sheets.length > 0 && saved.sheets.some((s) => s.id === saved.active)) return saved;
+    const response = await fetch(`/api/workbooks/${encodeURIComponent(id)}`);
+    if (!response.ok) return null;
+    const body = (await response.json()) as Workbook;
+    if (!Array.isArray(body.sheets) || body.sheets.length === 0) return null;
+    if (!body.sheets.some((sheet) => sheet.id === body.active)) body.active = body.sheets[0].id;
+    return body;
   } catch (error) {
-    console.warn("saved workbook rejected", error);
+    console.warn(error);
+    return null;
   }
-  return defaultWorkbook();
 }
 
 function describeSession(session: SessionInfo): string {
@@ -140,7 +183,8 @@ async function main(): Promise<void> {
   const store = new Store();
   store.setInfo(info, channelList.channels);
   const feed = new Feed(store);
-  const workbook = loadWorkbook();
+  // Replaced by the workbook opened below, before anything reads it.
+  let workbook: Workbook = { id: "", name: "", readonly: true, sheets: [], active: "" };
   const activeSheet = () => workbook.sheets.find((s) => s.id === workbook.active)!;
 
   const lapLists = new Map<string, { at: number; laps: LapInfo[] }>();
@@ -325,22 +369,40 @@ async function main(): Promise<void> {
 
   // ---- worksheets ---------------------------------------------------------
 
-  let lastSaved = "";
+  // Each worksheet's signature as last saved on the pit, in saved order.
+  let savedSignatures = new Map<string, string>();
+  let dirty = false;
+  let notice = "";
+  let noticeUntil = 0;
+  const say = (text: string) => {
+    notice = text;
+    noticeUntil = performance.now() + 6000;
+  };
+
   const saveActive = () => {
-    const sheet = activeSheet();
+    const sheet = workbook.sheets.find((s) => s.id === workbook.active);
+    if (!sheet) return;
     sheet.layout = dock.toJSON();
     sheet.view = currentView();
   };
+  /** Work out whether there are unsaved changes, and keep them across a reload. */
   const persist = () => {
-    const text = JSON.stringify(workbook);
-    if (text !== lastSaved) {
-      lastSaved = text;
-      localStorage.setItem(WORKBOOK_KEY, text);
+    if (!workbook.id) return;
+    const now = workbook.sheets.map(sheetSignature).join("\n");
+    const saved = [...savedSignatures.values()].join("\n");
+    dirty = now !== saved;
+    try {
+      if (dirty) sessionStorage.setItem(DRAFT_KEY + workbook.id, JSON.stringify(workbook));
+      else sessionStorage.removeItem(DRAFT_KEY + workbook.id);
+    } catch (error) {
+      console.warn("draft not kept", error);
     }
+    renderWorkbookBar();
   };
 
   const openSheet = (sheet: Sheet) => {
     workbook.active = sheet.id;
+    const untouched = sheet.layout === null;
     dock.clear();
     applyView(sheet.view);
     try {
@@ -350,7 +412,176 @@ async function main(): Promise<void> {
       console.warn("saved layout rejected", error);
       buildPreset(sheet.preset);
     }
+    if (untouched && savedSignatures.has(sheet.id)) {
+      // A worksheet saved without a layout is its preset: building it is not a change.
+      sheet.layout = dock.toJSON();
+      savedSignatures.set(sheet.id, sheetSignature(sheet));
+    }
     renderTabs();
+  };
+
+  // ---- workbooks ----------------------------------------------------------
+
+  let workbookList: WorkbookEntry[] = [];
+  const refreshList = async () => {
+    try {
+      const body = (await fetch("/api/workbooks").then((r) => r.json())) as { workbooks: WorkbookEntry[] };
+      workbookList = body.workbooks;
+    } catch (error) {
+      console.warn(error);
+    }
+  };
+
+  /** Open a workbook from the pit, with this tab's unsaved changes to it if there are any. */
+  const openWorkbook = async (id: string, discardDraft = false): Promise<void> => {
+    if (workbook.id) {
+      saveActive();
+      if (!discardDraft) persist();
+    }
+    let saved = await fetchWorkbook(id);
+    if (!saved && id !== DEFAULT_WORKBOOK) {
+      say("That workbook is no longer on the pit; opened the default");
+      id = DEFAULT_WORKBOOK;
+      saved = await fetchWorkbook(id);
+    }
+    if (!saved) {
+      // The pit cannot be asked: start from the built-in worksheets, unsaved.
+      saved = {
+        id: DEFAULT_WORKBOOK,
+        name: "Default",
+        readonly: true,
+        active: "live",
+        sheets: [{ id: "live", name: "Live", preset: "live", view: { kind: "live", span: 60_000 }, layout: null }],
+      };
+    }
+    savedSignatures = new Map(saved.sheets.map((sheet) => [sheet.id, sheetSignature(sheet)]));
+    let opened = saved;
+    if (discardDraft) sessionStorage.removeItem(DRAFT_KEY + id);
+    try {
+      let draft = sessionStorage.getItem(DRAFT_KEY + id);
+      if (!draft && id === DEFAULT_WORKBOOK) {
+        // Worksheets from before workbooks existed: carry them over once, as unsaved changes.
+        draft = localStorage.getItem(LEGACY_KEY);
+        localStorage.removeItem(LEGACY_KEY);
+      }
+      const parsed = draft ? (JSON.parse(draft) as Workbook) : null;
+      if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
+        opened = { ...saved, sheets: parsed.sheets, active: parsed.active };
+        if (!opened.sheets.some((sheet) => sheet.id === opened.active)) opened.active = opened.sheets[0].id;
+      }
+    } catch (error) {
+      console.warn("draft rejected", error);
+    }
+    workbook = opened;
+    localStorage.setItem(OPEN_KEY, workbook.id);
+    openSheet(activeSheet());
+    saveActive();
+    persist();
+  };
+
+  const saveWorkbook = async (id: string, name: string) => {
+    saveActive();
+    try {
+      await feed.request({
+        op: "workbook.save",
+        id,
+        document: { name, active: workbook.active, sheets: workbook.sheets },
+      });
+    } catch (error) {
+      say(`Not saved: ${(error as Error).message}`);
+      return;
+    }
+    if (id !== workbook.id) sessionStorage.removeItem(DRAFT_KEY + workbook.id);
+    workbook = { ...workbook, id, name, readonly: false };
+    savedSignatures = new Map(workbook.sheets.map((sheet) => [sheet.id, sheetSignature(sheet)]));
+    localStorage.setItem(OPEN_KEY, id);
+    say(`Saved "${name}" on the pit`);
+    await refreshList();
+    persist();
+  };
+
+  const workbookSelect = el("select", { title: "Workbook: a saved set of worksheets" });
+  const saveButton = el("button", { textContent: "Save", title: "Save this workbook on the pit for every screen" });
+  const saveAsButton = el("button", { textContent: "Save as", title: "Save a copy under a new name" });
+  const revertButton = el("button", { textContent: "Revert", title: "Drop unsaved changes" });
+  const deleteButton = el("button", { textContent: "Delete", title: "Delete this workbook from the pit" });
+  const nameInput = el("input", { placeholder: "Name for the copy", maxLength: 60, hidden: true });
+  const workbookBar = el(
+    "div",
+    { className: "workbook" },
+    workbookSelect,
+    saveButton,
+    saveAsButton,
+    nameInput,
+    revertButton,
+    deleteButton,
+  );
+  let deleteAsked = 0;
+  const renderWorkbookBar = () => {
+    const entries = workbookList.some((w) => w.id === workbook.id)
+      ? workbookList
+      : [...workbookList, { id: workbook.id, name: workbook.name, readonly: workbook.readonly }];
+    const wanted = entries.map((w) => `${w.id}\t${w.name}${w.id === workbook.id && dirty ? " •" : ""}`).join("\n");
+    if (workbookSelect.dataset.shown !== wanted) {
+      workbookSelect.dataset.shown = wanted;
+      workbookSelect.replaceChildren(
+        ...entries.map((w) =>
+          el("option", { value: w.id, textContent: `${w.name}${w.id === workbook.id && dirty ? " •" : ""}` }),
+        ),
+      );
+    }
+    workbookSelect.value = workbook.id;
+    saveButton.disabled = workbook.readonly || !dirty;
+    saveButton.classList.toggle("on", dirty && !workbook.readonly);
+    saveButton.title = workbook.readonly
+      ? "This workbook ships with openlaps and cannot be changed: use Save as"
+      : "Save this workbook on the pit for every screen";
+    saveAsButton.classList.toggle("on", dirty && workbook.readonly);
+    revertButton.disabled = !dirty;
+    deleteButton.disabled = workbook.readonly;
+    const asking = performance.now() < deleteAsked;
+    deleteButton.textContent = asking ? "Delete for everyone?" : "Delete";
+    deleteButton.classList.toggle("asking", asking);
+  };
+  workbookSelect.onchange = () => void openWorkbook(workbookSelect.value);
+  saveButton.onclick = () => void saveWorkbook(workbook.id, workbook.name);
+  saveAsButton.onclick = () => {
+    nameInput.hidden = false;
+    nameInput.value = workbook.readonly ? "" : `${workbook.name} copy`;
+    nameInput.focus();
+    nameInput.select();
+  };
+  nameInput.onkeydown = (event) => {
+    if (event.key === "Escape") nameInput.hidden = true;
+    if (event.key !== "Enter") return;
+    const name = nameInput.value.trim();
+    if (!name) return;
+    nameInput.hidden = true;
+    void saveWorkbook(slug(name), name);
+  };
+  nameInput.onblur = () => {
+    nameInput.hidden = true;
+  };
+  revertButton.onclick = () => void openWorkbook(workbook.id, true);
+  deleteButton.onclick = async () => {
+    if (performance.now() >= deleteAsked) {
+      deleteAsked = performance.now() + 4000;
+      renderWorkbookBar();
+      setTimeout(renderWorkbookBar, 4100);
+      return;
+    }
+    deleteAsked = 0;
+    const gone = workbook;
+    try {
+      await feed.request({ op: "workbook.delete", id: gone.id });
+    } catch (error) {
+      say(`Not deleted: ${(error as Error).message}`);
+      return;
+    }
+    sessionStorage.removeItem(DRAFT_KEY + gone.id);
+    say(`Deleted "${gone.name}"`);
+    await refreshList();
+    await openWorkbook(DEFAULT_WORKBOOK, true);
   };
 
   const switchTo = (id: string) => {
@@ -614,6 +845,7 @@ async function main(): Promise<void> {
 
   document.getElementById("sheets")!.append(
     el("div", { className: "title" }, "Workbench ", el("span", {}, info.vehicle)),
+    workbookBar,
     tabs,
     el("div", { className: "status" }, el("span", {}, dot, statusText), perfText),
   );
@@ -637,8 +869,8 @@ async function main(): Promise<void> {
     ),
   );
 
-  openSheet(activeSheet());
-  lastSaved = JSON.stringify(workbook);
+  await refreshList();
+  await openWorkbook(localStorage.getItem(OPEN_KEY) ?? DEFAULT_WORKBOOK);
   setInterval(() => {
     saveActive();
     persist();
@@ -702,7 +934,8 @@ async function main(): Promise<void> {
 
     let text: string;
     let ok = feed.status.connected && !feed.status.error;
-    if (store.kind === "range") text = "Time range";
+    if (performance.now() < noticeUntil) text = notice;
+    else if (store.kind === "range") text = "Time range";
     else if (store.kind === "lap") text = store.laps[0] ? `Lap ${store.laps[0].info.lap}` : "No lap chosen";
     else if (!feed.status.connected) text = "Not connected";
     else if (feed.status.error) text = feed.status.error;

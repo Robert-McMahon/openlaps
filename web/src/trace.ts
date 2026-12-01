@@ -4,7 +4,7 @@
 // reference lap is drawn behind the lap in a dimmed version of the same hue.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
-import { HOLD_MS, type Series, type Store } from "./store";
+import { DELTA_CHANNEL, HOLD_MS, type Series, type Store } from "./store";
 
 // Categorical slots in fixed order, stepped for the dark surface.
 export const SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"];
@@ -380,7 +380,10 @@ export class TracePanel implements IContentRenderer {
       for (const entry of this.entries) {
         const v = main(entry)?.valueAt(at) ?? NaN;
         let text = Number.isNaN(v) ? "–" : `${formatValue(v)} ${entry.series.units}`;
-        if (lapView && store.laps[1]) {
+        if (entry.name === DELTA_CHANNEL) {
+          // Signed, so a gain and a loss cannot be mistaken for each other.
+          if (!Number.isNaN(v)) text = `${v > 0 ? "+" : ""}${v.toFixed(3)} s`;
+        } else if (lapView && store.laps[1]) {
           // The reference lap's value at the same place, after the lap's own.
           const r = store.lapSeries(entry.name, 1)?.valueAt(at) ?? NaN;
           text += ` · ref ${Number.isNaN(r) ? "–" : formatValue(r)}`;

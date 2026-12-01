@@ -217,7 +217,7 @@ async function main(): Promise<void> {
       return;
     }
     if (preset === "lap") {
-      const speed = traces("traces-speed", "Speed", pick("position.speed"));
+      const speed = traces("traces-speed", "Speed", pick("position.speed", "lap.delta"));
       const driver = traces("traces-driver", "Driver", pick("car.throttle_pos", "car.brake_pedal_switch", "car.gear"), {
         referencePanel: speed,
         direction: "below",

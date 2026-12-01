@@ -41,6 +41,13 @@ export type Axis = "distance" | "time";
 export const DISTANCE_CHANNEL = "timing.distance";
 export const LAT_CHANNEL = "position.lat";
 export const LON_CHANNEL = "position.lon";
+/**
+ * Time gained or lost against the reference lap, in seconds: how much later
+ * (positive) or earlier (negative) the lap reached each place on the track.
+ * Worked out in the page from the two laps' distances; it exists only in a
+ * lap view with a reference lap.
+ */
+export const DELTA_CHANNEL = "lap.delta";
 const LAP_BASE_CHANNELS = [DISTANCE_CHANNEL, LAT_CHANNEL, LON_CHANNEL];
 // The history endpoint takes at most 32 channels in one request.
 const LAP_FETCH_CHANNELS = 24;
@@ -178,6 +185,8 @@ export class LapData {
   private readonly mapped = new Map<string, Series>();
   private distT = EMPTY;
   private distD = EMPTY;
+  /** Counts arrivals of the lap's distance, so what is built on it can tell. */
+  distVersion = 0;
 
   constructor(
     readonly session: string,
@@ -199,6 +208,29 @@ export class LapData {
       if (this.distD[i] < this.distD[i - 1]) this.distD[i] = this.distD[i - 1];
     }
     this.mapped.clear();
+    this.distVersion++;
+  }
+
+  /**
+   * This lap's time against `reference` at each place both laps reached, on
+   * the given axis of this lap.
+   */
+  delta(reference: LapData, axis: Axis): Series | null {
+    if (!this.ready("distance") || !reference.ready("distance")) return null;
+    const shared = Math.min(this.extent("distance"), reference.extent("distance"));
+    const n = upperBound(this.distD, this.distD.length, shared);
+    const x = new Float64Array(n);
+    const v = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const elapsed = this.distT[i] - this.info.start_ms;
+      const theirs = reference.tOfX(this.distD[i], "distance") - reference.info.start_ms;
+      x[i] = axis === "distance" ? this.distD[i] : elapsed;
+      v[i] = (elapsed - theirs) / 1000;
+    }
+    const s = new Series(DELTA_CHANNEL, "s");
+    s.histT = x;
+    s.histAvg = s.histMin = s.histMax = v;
+    return s;
   }
 
   /** Whether the lap can be drawn on this axis yet. */
@@ -322,6 +354,7 @@ export class Store {
   /** The lap shown and its reference, in a "lap" view. */
   laps: [LapData | null, LapData | null] = [null, null];
   private fitWanted = false;
+  private deltaHeld: { key: string; series: Series | null } | null = null;
 
   mode: Mode = "live";
   rate = 1;
@@ -344,8 +377,8 @@ export class Store {
 
   setInfo(info: Info, channels: ChannelInfo[]): void {
     this.serverOffset = info.server_ms - Date.now();
-    this.channels = channels;
-    for (const c of channels) this.units.set(c.name, c.units);
+    this.channels = [...channels, { name: DELTA_CHANNEL, units: "s" }];
+    for (const c of this.channels) this.units.set(c.name, c.units);
   }
 
   // ---- channels -----------------------------------------------------------
@@ -372,8 +405,9 @@ export class Store {
     this.onChannelsChanged();
   }
 
+  /** The channels on screen that the pit holds samples for. */
   activeChannels(): string[] {
-    return [...this.series.keys()].sort();
+    return [...this.series.keys()].filter((name) => name !== DELTA_CHANNEL).sort();
   }
 
   // ---- clock and view -----------------------------------------------------
@@ -540,7 +574,16 @@ export class Store {
 
   /** A channel of the lap shown (0) or of the reference lap (1). */
   lapSeries(name: string, which: 0 | 1): Series | null {
+    if (name === DELTA_CHANNEL) return which === 0 ? this.delta() : null;
     return this.laps[which]?.series(name, this.axis, this.units.get(name) ?? "") ?? null;
+  }
+
+  private delta(): Series | null {
+    const [lap, reference] = this.laps;
+    if (!lap || !reference) return null;
+    const key = `${lap.session}|${lap.info.lap}|${lap.distVersion}|${reference.info.lap}|${reference.distVersion}|${this.axis}`;
+    if (this.deltaHeld?.key !== key) this.deltaHeld = { key, series: lap.delta(reference, this.axis) };
+    return this.deltaHeld.series;
   }
 
   startReplay(fromMs: number, rate: number, keep = false): void {
@@ -587,7 +630,7 @@ export class Store {
       this.ensureLaps();
       return;
     }
-    if (this.fetching || this.series.size === 0) return;
+    if (this.fetching || this.activeChannels().length === 0) return;
     const now = performance.now();
     if (now - this.lastFetchStart < 250) return;
     const key = `${this.epoch}|${this.activeChannels().join(",")}`;

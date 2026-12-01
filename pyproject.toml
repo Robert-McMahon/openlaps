@@ -17,6 +17,7 @@ dependencies = [
     "pyserial>=3.5",
     "python-can>=4.6.1",
     "pyyaml>=6.0.3",
+    "websockets>=15",
 ]
 
 [project.scripts]
@@ -33,6 +34,7 @@ openlaps-pit-monitor = "pit.pit_monitor.__main__:main"
 openlaps-notifier = "pit.notifier.__main__:main"
 openlaps-strategy = "pit.strategy.__main__:main"
 openlaps-timing-feed = "pit.timing_feed.__main__:main"
+openlaps-workbench = "pit.workbench.__main__:main"
 
 [project.optional-dependencies]
 dev = [

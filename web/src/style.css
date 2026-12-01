@@ -1,0 +1,278 @@
+:root {
+  color-scheme: dark;
+  --surface: #191919;
+  --surface-raised: #222222;
+  --line: #333333;
+  --text: #efefef;
+  --text-secondary: #9c9c9c;
+  --accent: #338ced;
+  --good: #0aac23;
+  --warning: #fbb315;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--surface);
+  color: var(--text);
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+#toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+
+#toolbar .title {
+  font-weight: 600;
+}
+
+#toolbar .title span {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.group > label {
+  color: var(--text-secondary);
+  margin-right: 2px;
+}
+
+#toolbar button,
+#toolbar select,
+#toolbar input {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+}
+
+#toolbar button {
+  cursor: pointer;
+}
+
+#toolbar button:hover {
+  border-color: #555555;
+}
+
+#toolbar button.on {
+  border-color: var(--accent);
+  background: #1d3552;
+}
+
+.status {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.status .dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.status .dot.ok {
+  background: var(--good);
+}
+
+#dock {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+/* ---- trace panel ---- */
+
+.trace {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+  color: var(--text);
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+.trace canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.trace-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 6px 8px 4px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 4px 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.chip-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.chip-name {
+  color: var(--text-secondary);
+}
+
+.chip-value {
+  min-width: 68px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.chip-remove,
+.chip-add {
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+
+.chip-remove {
+  padding: 0 3px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.chip-add {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+}
+
+.chip-remove:hover,
+.chip-add:hover {
+  color: var(--text);
+}
+
+.picker {
+  position: fixed;
+  z-index: 1000;
+  width: 320px;
+  padding: 6px;
+  border: 1px solid #555555;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font: 13px/1.4 system-ui, sans-serif;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 50%);
+}
+
+.picker input {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+
+.picker-list {
+  max-height: 320px;
+  margin-top: 6px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+}
+
+.picker-row {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-row span {
+  color: var(--text-secondary);
+}
+
+.picker-row:hover {
+  background: #2e2e2e;
+}
+
+/* ---- embedded pages ---- */
+
+.frame {
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+}
+
+.frame iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #000000;
+}
+
+.group-action {
+  height: 100%;
+  padding: 0 9px;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.group-action:hover {
+  color: var(--text);
+}

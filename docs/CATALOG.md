@@ -439,8 +439,9 @@ mapper.
 
 ## Example profile coverage: DBC signals -> canonical channels
 
-This table lists the CAN signals from the four DBCs (`haltech-ecu.dbc`,
-`haltech-multiplexed.dbc`, `haltech-wideband.dbc`, `fdi-imu.dbc`) that
+This table lists the CAN signals from the five DBCs (`haltech-ecu.dbc`,
+`haltech-multiplexed.dbc`, `haltech-wideband.dbc`, `fdi-imu.dbc`,
+`briter-steering.dbc`) that
 `profiles/example-club-racer/catalog.yaml` maps, and the canonical channel
 each one maps to. A `*` stands for every matching signal that the catalog
 maps. The catalog file is the source; this table repeats it by signal name
@@ -510,6 +511,7 @@ signals other than `PD16A_SPI_4_STATE`, or the configuration (`_CFG_`) and
 | `IMU_PITCH` | `car.pitch` |
 | `IMU_YAW` | `car.yaw` |
 | `IMU_TEMPERATURE` | `car.imu_temp` |
+| `STEERING_ANGLE` | `car.steering_angle` |
 | `LAMBDA_OVERALL` | `car.lambda_overall` |
 | `TARGET_LAMBDA` | `car.target_lambda` |
 | `IGNITION_ANGLE_LEADING` | `car.ignition_angle_leading` |

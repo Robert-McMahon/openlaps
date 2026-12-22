@@ -152,6 +152,11 @@ channels:
   car.roll: { from: "can0:imu.FDI_UKF_EULER.IMU_ROLL", units: "deg" }
   car.yaw: { from: "can0:imu.FDI_UKF_EULER.IMU_YAW", units: "deg" }
 
+  # ---- Steering: Briter BRT38 multi-turn absolute encoder (device: steering) ----
+  # Encoder shaft angle, 50 Hz, 0.35 deg per count. 0 deg is straight ahead
+  # only once the encoder midpoint has been set in the car (see the DBC).
+  car.steering_angle: { from: "can0:steering.STEERING_ENCODER.STEERING_ANGLE", units: "deg" }
+
   # ---- PDM/keypad: PD16A power distribution module (device: haltech2, haltech-multiplexed.dbc) ----
   # PD16A_DIAGNOSTICS: ~2 Hz device-health telemetry -- rail voltages, temps,
   # total current, and per-driver-pair thermal status. These describe the PD16

@@ -5,7 +5,7 @@
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { openPicker } from "./picker";
-import { DELTA_CHANNEL, HOLD_MS, type Series, type Store } from "./store";
+import { DELTA_CHANNEL, type Series, type Store } from "./store";
 
 // Categorical slots in fixed order, stepped for the dark surface.
 export const SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"];
@@ -396,7 +396,7 @@ function fillSeries(
   yOf: (v: number) => number,
   thickness: number,
 ): void {
-  const hold = Math.max(HOLD_MS, 3 * series.bucketMs);
+  const hold = Math.max(series.holdMs, 3 * series.bucketMs);
   let column = NaN;
   let top = 0;
   let bottom = 0;

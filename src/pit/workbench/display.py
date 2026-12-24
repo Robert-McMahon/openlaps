@@ -65,12 +65,53 @@ class Limits(_Strict):
         return self
 
 
+class Ratio(_Strict):
+    """One channel divided by another, both averaged over ``over_s`` first.
+
+    Both are taken in the units shown. ``to_at_least`` leaves out the
+    intervals in which the divisor says nothing: an engine that is not
+    turning has no oil pressure per 1000 rpm.
+    """
+
+    of: str
+    to: str
+    scale: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    over_s: Annotated[float, Field(gt=0, le=60, allow_inf_nan=False)] = 1.0
+    to_at_least: _FINITE = 0.0
+
+
+class Calculated(_Strict):
+    """A channel the page works out from others (`web/src/calc.ts`)."""
+
+    units: str = ""
+    ratio: Ratio
+
+
 class DisplayConfig(_Strict):
-    """Conversions by the unit a channel reports, exceptions by name, and limits."""
+    """Conversions by the unit a channel reports, exceptions by name, and limits.
+
+    ``calculated`` defines channels the page works out. ``held`` names
+    channels that are sent when they change and not at a rate (a lap number,
+    the last lap time): their value stands until the next one. ``lap_times``
+    names channels in seconds that are shown as a lap time.
+    """
 
     units: dict[str, Conversion] = {}
     channels: dict[str, Conversion] = {}
     limits: dict[str, Limits] = {}
+    held: frozenset[str] = frozenset()
+    lap_times: frozenset[str] = frozenset()
+    calculated: dict[str, Calculated] = {}
+
+    @model_validator(mode="after")
+    def _calculated_names(self) -> DisplayConfig:
+        for name, rule in self.calculated.items():
+            # Their own prefix, so one can never be taken for a channel the car sends.
+            if not name.startswith("calc."):
+                raise ValueError(f"calculated channel {name!r} must be named calc.<something>")
+            if rule.ratio.of in self.calculated or rule.ratio.to in self.calculated:
+                raise ValueError(f"{name}: a calculated channel cannot be made from another")
+        return self
 
     def conversion(self, channel: str, units: str) -> Conversion | None:
         """The rule for one channel, or None to show it as reported."""

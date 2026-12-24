@@ -10,6 +10,7 @@
 // pixel. `tail` is every sample the feed has delivered since, at full rate.
 // The two never overlap: a history answer trims the tail to what follows it.
 
+import { ratio, type Points, type Ratio } from "./calc";
 import type { Limits } from "./limits";
 import { pieces, type LapLine, type Section } from "./sections";
 
@@ -17,6 +18,11 @@ export interface ChannelInfo {
   name: string;
   units: string;
   limits?: Limits;
+  /** Sent when it changes, not at a rate: its value stands until the next. */
+  held?: boolean;
+  format?: "lap_time";
+  /** Worked out in the page from other channels, not sent by the car. */
+  ratio?: Ratio;
 }
 
 export interface Info {
@@ -81,6 +87,8 @@ export class Series {
   tailT = new Float64Array(TAIL_START_CAPACITY);
   tailV = new Float64Array(TAIL_START_CAPACITY);
   tailN = 0;
+  /** How long a value stands when nothing newer arrives, in ms. */
+  holdMs = HOLD_MS;
 
   constructor(
     readonly name: string,
@@ -162,7 +170,7 @@ export class Series {
         value = this.histAvg[i];
       }
     }
-    return t - at <= Math.max(HOLD_MS, 3 * this.bucketMs) ? value : NaN;
+    return t - at <= Math.max(this.holdMs, 3 * this.bucketMs) ? value : NaN;
   }
 }
 
@@ -364,6 +372,7 @@ const HISTORY_MARGIN = 0.25;
 // The database trails the feed by its ingest cadence; newer buckets than
 // this are left to the tail.
 const LIVE_SETTLE_MS = 3_000;
+const CALC_REFRESH_MS = 250;
 
 interface Fetched {
   key: string;
@@ -380,6 +389,11 @@ export class Store {
   private readonly refs = new Map<string, number>();
   readonly units = new Map<string, string>();
   readonly limits = new Map<string, Limits>();
+  readonly held = new Set<string>();
+  readonly ratios = new Map<string, Ratio>();
+  private calcAt = 0;
+  private readonly calcSeen = new Map<string, string>();
+  readonly lapTimes = new Set<string>();
   channels: ChannelInfo[] = [];
 
   span = 60_000;
@@ -422,6 +436,9 @@ export class Store {
     for (const c of this.channels) {
       this.units.set(c.name, c.units);
       if (c.limits) this.limits.set(c.name, c.limits);
+      if (c.held) this.held.add(c.name);
+      if (c.ratio) this.ratios.set(c.name, c.ratio);
+      if (c.format === "lap_time") this.lapTimes.add(c.name);
     }
   }
 
@@ -431,10 +448,19 @@ export class Store {
     let s = this.series.get(name);
     if (!s) {
       s = new Series(name, this.units.get(name) ?? "");
+      if (this.held.has(name)) s.holdMs = Infinity;
       this.series.set(name, s);
     }
     this.refs.set(name, (this.refs.get(name) ?? 0) + 1);
-    if (this.refs.get(name) === 1) this.onChannelsChanged();
+    if (this.refs.get(name) === 1) {
+      // A calculated channel holds the channels it is worked out from.
+      const rule = this.ratios.get(name);
+      if (rule) {
+        this.acquire(rule.of);
+        this.acquire(rule.to);
+      }
+      this.onChannelsChanged();
+    }
     return s;
   }
 
@@ -446,12 +472,61 @@ export class Store {
     }
     this.refs.delete(name);
     this.series.delete(name);
+    this.calcSeen.delete(name);
+    const rule = this.ratios.get(name);
+    if (rule) {
+      this.release(rule.of);
+      this.release(rule.to);
+    }
     this.onChannelsChanged();
   }
 
   /** The channels on screen that the pit holds samples for. */
   activeChannels(): string[] {
-    return [...this.series.keys()].filter((name) => name !== DELTA_CHANNEL).sort();
+    return [...this.series.keys()].filter((name) => name !== DELTA_CHANNEL && !this.ratios.has(name)).sort();
+  }
+
+  /** Called every frame: bring the calculated channels on screen up to date. */
+  private refreshCalculated(): void {
+    const now = performance.now();
+    if (now - this.calcAt < CALC_REFRESH_MS) return;
+    this.calcAt = now;
+    for (const [name, rule] of this.ratios) {
+      const s = this.series.get(name);
+      const of = this.series.get(rule.of);
+      const to = this.series.get(rule.to);
+      if (!s || !of || !to) continue;
+      // Only when what it is worked out from has changed.
+      const seen = [of, to].map((i) => `${i.histT.length}:${i.histT[0]}:${i.tailN}:${i.tailT[0]}`).join("|");
+      if (this.calcSeen.get(name) === seen) continue;
+      this.calcSeen.set(name, seen);
+      const points = (input: Series): Points => {
+        const out: Points = { t: [], v: [] };
+        input.forRange(-Infinity, Infinity, (t, _lo, _hi, v) => {
+          out.t.push(t);
+          out.v.push(v);
+        });
+        return out;
+      };
+      // History that is already coarser than the rule is divided as it is.
+      const over = Math.max(rule.over_ms, of.bucketMs, to.bucketMs);
+      const made = ratio(points(of), points(to), rule, over);
+      s.histT = Float64Array.from(made.t);
+      s.histAvg = s.histMin = s.histMax = Float64Array.from(made.v);
+      s.bucketMs = over;
+      s.tailN = 0;
+    }
+  }
+
+  /** A calculated channel for one lap, made once its channels are here. */
+  private calculateLap(lap: LapData, name: string, rule: Ratio): void {
+    if (lap.raw.has(name)) return;
+    const of = lap.raw.get(rule.of);
+    const to = lap.raw.get(rule.to);
+    if (!of || !to) return;
+    const points = (c: { t: Float64Array; avg: Float64Array }): Points => ({ t: [...c.t], v: [...c.avg] });
+    const made = ratio(points(of), points(to), rule);
+    lap.setColumns(name, toColumns({ t: made.t, avg: made.v }));
   }
 
   // ---- clock and view -----------------------------------------------------
@@ -620,6 +695,9 @@ export class Store {
   /** A channel of the lap shown (0) or of the reference lap (1). */
   lapSeries(name: string, which: 0 | 1): Series | null {
     if (name === DELTA_CHANNEL) return which === 0 ? this.delta() : null;
+    const rule = this.ratios.get(name);
+    const lap = this.laps[which];
+    if (rule && lap) this.calculateLap(lap, name, rule);
     return this.laps[which]?.series(name, this.axis, this.units.get(name) ?? "") ?? null;
   }
 
@@ -700,6 +778,7 @@ export class Store {
 
   /** Called every frame: fetch history when what is held no longer fits the view. */
   ensureHistory(): void {
+    this.refreshCalculated();
     if (this.kind === "lap") {
       this.ensureLaps();
       return;

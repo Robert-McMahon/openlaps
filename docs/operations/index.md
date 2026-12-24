@@ -6,7 +6,7 @@ openlaps has two separately managed stacks joined by one NATS leafnode.
 | --- | --- | --- |
 | Primary config | `deploy/vehicle-compose.yaml`, or systemd units on some targets | `deploy/pit-compose.yaml` |
 | Durable stream | `TELE` | `TELE_VEHICLE`, sourced from the vehicle |
-| Main services | NATS, agent, optional go2rtc, optional `openlaps-link` | NATS, TimescaleDB, MQTT, Grafana and ten application services, optional `link` |
+| Main services | NATS, agent, optional go2rtc, optional `openlaps-link` | NATS, TimescaleDB, MQTT, Grafana and eleven application services, optional `link` |
 | Operator surface | service logs and NATS monitoring | Grafana, session control and notifier |
 
 ## Deployment sequence

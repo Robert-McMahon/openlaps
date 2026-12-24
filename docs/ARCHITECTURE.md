@@ -226,6 +226,11 @@ flowchart LR
     nothing when no dashboard is open. If no frames arrive for 30 s the
     live-decoder shows the pit's sourced copy until they return.
 
+- **workbench** serves a web page that draws traces and readouts. It reads
+  history from TimescaleDB and live samples from the pit's sourced stream, so
+  the page gets every sample the pit receives. It is not affected by
+  `OPENLAPS_LIVE_SOURCE`: on a slow link it shows the backlog in order, as
+  the `pit` source does. See [Workbench](operations/workbench.md).
 - **timing-extrapolator** publishes running lap and sector clocks for the
   pit wall between the vehicle's timing events.
 - **session-control** publishes driver, stint and session state on

@@ -116,6 +116,7 @@ recreated run `docker compose -f deploy/pit-compose.yaml up -d link` too.
 | Surface | URL |
 | --- | --- |
 | Grafana | `http://<pit-host>:3000` |
+| [Workbench](workbench.md) | `http://<pit-host>:8091` |
 | Session control | `http://<pit-host>:8080` |
 | Notifier/annunciator | `http://<pit-host>:8086` |
 | ntfy | `http://<pit-host>:8087` |

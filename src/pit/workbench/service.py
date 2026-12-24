@@ -2,7 +2,7 @@
 
 - ``GET /`` and the built front end (``web/``, built into ``static/``).
 - ``GET /api/info``, ``/api/channels``, ``/api/history``, ``/api/sessions``,
-  ``/api/laps``: JSON.
+  ``/api/laps``, ``/api/sections``: JSON.
 - ``GET /api/workbooks`` and ``/api/workbooks/<id>``: the saved sets of
   worksheets (`pit.workbench.workbooks`). They are saved and deleted over
   the WebSocket, because this server's HTTP side reads no request bodies.
@@ -110,6 +110,14 @@ SELECT session_lap,
 FROM v_session_laps
 WHERE vehicle_id = %s AND session_id = %s AND lap_start_at IS NOT NULL
 ORDER BY session_lap
+"""
+# Fractions of a lap, not metres: the car's lap distance runs a little short
+# or long of the map the sections were drawn on.
+_SECTIONS_SQL = """
+SELECT name, kind, start_fraction, end_fraction
+FROM v_track_sections
+WHERE track_name = %s
+ORDER BY seq
 """
 _MAX_FEED_CHANNELS = 128
 _REPLAY_RATES = (0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0)
@@ -339,6 +347,8 @@ class Workbench:
                 return await self._sessions()
             if url.path == "/api/laps":
                 return await self._laps(parse_qs(url.query))
+            if url.path == "/api/sections":
+                return await self._sections(parse_qs(url.query))
             if url.path == "/api/workbooks":
                 return _json({"workbooks": self.workbooks.list()})
             if url.path.startswith("/api/workbooks/"):
@@ -456,6 +466,23 @@ class Workbench:
                         "stint": stint,
                     }
                     for lap, start_ms, end_ms, time_s, kind, clean, driver, stint in rows
+                ]
+            }
+        )
+
+    async def _sections(self, query: dict[str, list[str]]) -> Response:
+        """The named sections of one track, in lap order; none if it has none."""
+        track = query.get("track", [""])[0]
+        if not track:
+            return _json({"error": "bad request: name a track"}, HTTPStatus.BAD_REQUEST)
+        rows = await self._rows(_SECTIONS_SQL, (track,))
+        if rows is None:
+            return _json({"error": "sections unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+        return _json(
+            {
+                "sections": [
+                    {"name": name, "kind": kind, "start": start, "end": end}
+                    for name, kind, start, end in rows
                 ]
             }
         )

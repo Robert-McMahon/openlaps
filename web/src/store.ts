@@ -11,6 +11,7 @@
 // The two never overlap: a history answer trims the tail to what follows it.
 
 import type { Limits } from "./limits";
+import { pieces, type LapLine, type Section } from "./sections";
 
 export interface ChannelInfo {
   name: string;
@@ -51,6 +52,15 @@ export const LON_CHANNEL = "position.lon";
  * lap view with a reference lap.
  */
 export const DELTA_CHANNEL = "lap.delta";
+export const SPEED_CHANNEL = "position.speed";
+
+/** A track section, or the part of one on either side of the start line, on the lap axis. */
+export interface Stretch {
+  name: string;
+  kind: "corner" | "straight";
+  from: number;
+  to: number;
+}
 const LAP_BASE_CHANNELS = [DISTANCE_CHANNEL, LAT_CHANNEL, LON_CHANNEL];
 // The history endpoint takes at most 32 channels in one request.
 const LAP_FETCH_CHANNELS = 24;
@@ -296,6 +306,30 @@ export class LapData {
     const i = upperBound(columns.t, columns.t.length, t) - 1;
     return i >= 0 ? columns.avg[i] : NaN;
   }
+
+  /** The lowest value between two capture times, or NaN when there is none. */
+  lowest(name: string, from: number, to: number): number {
+    const columns = this.raw.get(name);
+    if (!columns) return NaN;
+    let low = Infinity;
+    // From the sample in force at `from`, so a short stretch is never empty.
+    for (let i = Math.max(upperBound(columns.t, columns.t.length, from) - 1, 0); i < columns.t.length; i++) {
+      if (columns.t[i] > to) break;
+      if (columns.min[i] < low) low = columns.min[i];
+    }
+    return Number.isFinite(low) ? low : NaN;
+  }
+
+  /** The lap as the corner table reads it, or null until distance and speed are here. */
+  line(speed: string): LapLine | null {
+    if (!this.ready("distance") || !this.raw.has(speed)) return null;
+    return {
+      extent: this.extent("distance"),
+      timeAt: (metres) => this.tOfX(metres, "distance"),
+      speedAt: (ms) => this.valueAtT(speed, ms),
+      slowest: (from, to) => this.lowest(speed, from, to),
+    };
+  }
 }
 
 function lowerBound(a: Float64Array, n: number, x: number): number {
@@ -359,6 +393,9 @@ export class Store {
   laps: [LapData | null, LapData | null] = [null, null];
   private fitWanted = false;
   private deltaHeld: { key: string; series: Series | null } | null = null;
+  /** The named sections of the track the lap shown was driven on. */
+  sections: Section[] = [];
+  private stretchesHeld: { key: string; sections: Section[]; stretches: Stretch[] } | null = null;
 
   mode: Mode = "live";
   rate = 1;
@@ -584,6 +621,35 @@ export class Store {
   lapSeries(name: string, which: 0 | 1): Series | null {
     if (name === DELTA_CHANNEL) return which === 0 ? this.delta() : null;
     return this.laps[which]?.series(name, this.axis, this.units.get(name) ?? "") ?? null;
+  }
+
+  /** The track's sections along the lap shown, on the current axis. */
+  stretches(): Stretch[] {
+    const lap = this.laps[0];
+    if (this.kind !== "lap" || !lap || this.sections.length === 0 || !lap.ready("distance")) return [];
+    const key = `${lap.session}|${lap.info.lap}|${lap.distVersion}|${this.axis}`;
+    const held = this.stretchesHeld;
+    if (held && held.key === key && held.sections === this.sections) return held.stretches;
+    const extent = lap.extent("distance");
+    const place = (metres: number) =>
+      this.axis === "distance" ? metres : lap.xOfT(lap.tOfX(metres, "distance"), this.axis);
+    const stretches: Stretch[] = [];
+    for (const section of this.sections) {
+      for (const [from, to] of pieces(section, extent)) {
+        stretches.push({ name: section.name, kind: section.kind, from: place(from), to: place(to) });
+      }
+    }
+    this.stretchesHeld = { key, sections: this.sections, stretches };
+    return stretches;
+  }
+
+  /** Show one stretch of the lap, with a little of what is either side. */
+  showStretch(from: number, to: number): void {
+    if (this.kind !== "lap") return;
+    const margin = (to - from) * 0.15;
+    this.span = Math.max(to - from + 2 * margin, MIN_SPAN_LAP[this.axis]);
+    this.end = to + margin;
+    this.clampView();
   }
 
   private delta(): Series | null {

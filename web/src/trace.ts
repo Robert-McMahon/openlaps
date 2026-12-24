@@ -14,6 +14,9 @@ const AXIS_TEXT = "#9c9c9c";
 const CURSOR = "#bdbdbd";
 const GUTTER = 54;
 const AXIS_HEIGHT = 20;
+// A second row under the axis, for the names of the track's sections.
+const SECTION_ROW = 15;
+const CORNER_SHADE = "rgba(255, 255, 255, 0.045)";
 const LANE_GAP = 8;
 const REFERENCE_ALPHA = 0.42;
 
@@ -200,8 +203,9 @@ export class TracePanel implements IContentRenderer {
     // A lap has an end of its own: nothing is held on towards "now".
     const clock = lapView ? -Infinity : store.clock();
     const main = (entry: Entry) => (lapView ? store.lapSeries(entry.name, 0) : entry.series);
+    const stretches = lapView ? store.stretches() : [];
     const plotW = width - GUTTER;
-    const plotH = height - AXIS_HEIGHT;
+    const plotH = height - AXIS_HEIGHT - (stretches.length > 0 ? SECTION_ROW : 0);
     const xOf = (t: number) => GUTTER + ((t - start) / span) * plotW;
 
     // Lanes: one per unit, in the order the units first appear. Channels
@@ -234,6 +238,25 @@ export class TracePanel implements IContentRenderer {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (const t of ticks.at) ctx.fillText(ticks.label(t), xOf(t), plotH + 5);
+
+    // The track's sections: corners shaded, and each named under the axis
+    // where its name fits.
+    const rowTop = plotH + AXIS_HEIGHT;
+    for (const stretch of stretches) {
+      if (stretch.to <= start || stretch.from >= end) continue;
+      const left = Math.max(xOf(stretch.from), GUTTER);
+      const right = Math.min(xOf(stretch.to), width);
+      if (stretch.kind === "corner") {
+        ctx.fillStyle = CORNER_SHADE;
+        ctx.fillRect(left, 0, right - left, plotH);
+        ctx.fillRect(left, rowTop, right - left, SECTION_ROW - 2);
+      }
+      if (right - left >= ctx.measureText(stretch.name).width + 6) {
+        ctx.fillStyle = AXIS_TEXT;
+        ctx.fillText(stretch.name, (left + right) / 2, rowTop + 1);
+      }
+    }
+    ctx.fillStyle = AXIS_TEXT;
 
     let laneIndex = 0;
     for (const [title, entries] of lanes) {

@@ -249,6 +249,7 @@ def test_the_shipped_workbook_names_catalog_channels():
         "Engine",
         "Temperatures and pressures",
         "Fuel and electrical",
+        "Reliability",
     ]
     for sheet in document["sheets"]:
         placed: set[str] = set()
@@ -257,9 +258,14 @@ def test_the_shipped_workbook_names_catalog_channels():
             against = panel.get("below") or panel.get("right")
             assert against is None or against in placed, f"{panel['id']} is placed before {against}"
             placed.add(panel["id"])
-            # timing.* comes from the vehicle's lap timing, not the catalog.
+            # timing.* and lap.* come from the vehicle's lap timing, not the catalog.
             channels = panel.get("channels", [])
-            named = {c for c in channels if not c.startswith("timing.")}
+            named = {c for c in channels if not c.startswith(("timing.", "lap."))}
+            # A calculated channel is defined in the display file, from catalog channels.
+            calculated = _display().calculated
+            for name in named & set(calculated):
+                assert {calculated[name].ratio.of, calculated[name].ratio.to} <= catalog
+            named -= set(calculated)
             assert named <= catalog, f"{sheet['id']}/{panel['id']}: {named - catalog}"
             assert len(channels) <= (24 if panel["component"] == "readouts" else 8)
 
@@ -271,6 +277,9 @@ def test_the_shipped_workbook_names_catalog_channels():
         "limits: { car.rpm: {} }",
         'units: { K: { to: "°C", scale: -1 } }',
         "colours: {}",
+        "calculated: { oil_per_rpm: { ratio: { of: car.oil_pressure, to: car.rpm } } }",
+        "calculated: { calc.a: { ratio: { of: car.rpm, to: car.rpm, over_s: 0 } } }",
+        "calculated: { calc.a: { ratio: { of: calc.a, to: car.rpm } } }",
         "units: [",
     ],
 )
@@ -354,6 +363,8 @@ def _telemetry_registry() -> pb.ChannelRegistry:
     registry = pb.ChannelRegistry(registry_seq=1, vehicle_id=VEHICLE)
     registry.channels.add(id=1, name="car.rpm", units="RPM", type=pb.ValueType.UINT)
     registry.channels.add(id=2, name="car.coolant_temp", units="K", type=pb.ValueType.DOUBLE)
+    registry.channels.add(id=3, name="lap.number", type=pb.ValueType.UINT)
+    registry.channels.add(id=4, name="lap.last_time", units="s", type=pb.ValueType.DOUBLE)
     return registry
 
 
@@ -368,6 +379,18 @@ def _seed_samples(conn: psycopg.Connection) -> None:
         "SELECT to_timestamp(%s / 1000.0) + i * interval '100 ms', c.channel_key, "
         "       CASE WHEN c.name = 'car.rpm' THEN 3000 + i ELSE 363.15 END "
         "FROM generate_series(0, 19) i, channels c",
+        (T0_MS,),
+    )
+    # Sent once a lap: the newest one is a minute before the samples above.
+    conn.execute(
+        "INSERT INTO channels (vehicle_id, name, units, value_type) "
+        "VALUES (%s, 'lap.number', '', 1)",
+        (VEHICLE,),
+    )
+    conn.execute(
+        "INSERT INTO samples (time, channel_key, value) "
+        "SELECT to_timestamp(%s / 1000.0) - i * interval '60 s', c.channel_key, 7 - i "
+        "FROM generate_series(1, 2) i, channels c WHERE c.name = 'lap.number'",
         (T0_MS,),
     )
     conn.execute(
@@ -438,6 +461,14 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             assert [(c["name"], c["units"]) for c in listed] == [
                 ("car.coolant_temp", "°C"),
                 ("car.rpm", "RPM"),
+                ("lap.last_time", "s"),
+                ("lap.number", ""),
+            ]
+            assert [(c.get("held"), c.get("format")) for c in listed] == [
+                (None, None),
+                (None, None),
+                (True, "lap_time"),
+                (True, None),
             ]
             assert listed[1]["limits"] == {"warn_above": 6500, "critical_above": 7000}
 
@@ -445,6 +476,13 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
             assert series["car.rpm"]["avg"] == [3000 + i for i in range(20)]
             assert series["car.coolant_temp"]["avg"] == [pytest.approx(90.0)] * 20
+
+            # A held channel's value stands until the next: the answer carries
+            # the newest sample before the range, and only that one.
+            query = f"channels=lap.number,car.rpm&from={T0_MS}&to={T0_MS + 2000}&points=1000"
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["lap.number"] == {"t": [T0_MS - 60_000], "avg": [6.0]}
+            assert len(series["car.rpm"]["t"]) == 20
 
             sections = (await asyncio.to_thread(get, "/api/sections?track=Test-Track"))["sections"]
             assert [(s["name"], s["kind"]) for s in sections] == [

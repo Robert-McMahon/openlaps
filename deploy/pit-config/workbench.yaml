@@ -11,6 +11,14 @@
 #   limits    where a readout turns amber (warn) or red (critical), in the
 #             units shown. These only colour the page. Alerts come from the
 #             profile's alarms.yaml.
+#   held      channels sent when they change and not at a rate. Their value
+#             stands until the next one; any other channel shows a dash
+#             after 30 s of silence.
+#   lap_times channels in seconds that are shown as a lap time (1:24.40)
+#   calculated channels the page works out from others, named calc.<name>.
+#             ratio: `of` divided by `to`, times `scale`, both in the units
+#             shown and averaged over `over_s` seconds first; intervals where
+#             `to` is under `to_at_least` are left out.
 
 units:
   K: { to: "°C", offset: -273.15 }
@@ -23,6 +31,15 @@ units:
 channels:
   # Gauge pressure: 0 is atmospheric, boost is positive.
   car.map: { to: "psig", scale: 0.145038, offset: -14.69598 }
+
+held: [lap.number, lap.last_time, lap.best_time, lap.sector]
+
+lap_times: [lap.last_time, lap.best_time, timing.predicted_lap]
+
+calculated:
+  calc.oil_pressure_per_1000_rpm:
+    units: "psi per 1000 rpm"
+    ratio: { of: car.oil_pressure, to: car.rpm, scale: 1000, over_s: 1, to_at_least: 500 }
 
 limits:
   car.rpm: { warn_above: 6500, critical_above: 7000 }

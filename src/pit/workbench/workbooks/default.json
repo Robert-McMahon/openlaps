@@ -29,6 +29,9 @@
             "car.air_temp",
             "car.fuel_level",
             "car.surge_tank_switch",
+            "lap.number",
+            "lap.last_time",
+            "lap.best_time",
             "timing.lap_elapsed",
             "timing.delta_best"
           ]
@@ -251,6 +254,53 @@
             "car.battery_v"
           ],
           "below": "fuel-level"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 1800000
+      },
+      "layout": null
+    },
+    {
+      "id": "reliability",
+      "name": "Reliability",
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "rel-oil",
+          "title": "Oil pressure per 1000 rpm, oil temperature and engine speed",
+          "component": "traces",
+          "channels": [
+            "calc.oil_pressure_per_1000_rpm",
+            "car.oil_pressure",
+            "car.oil_temp",
+            "car.rpm"
+          ]
+        },
+        {
+          "id": "rel-knock",
+          "title": "Knock, lambda and manifold pressure",
+          "component": "traces",
+          "channels": [
+            "car.knock_level1",
+            "car.knock_level2",
+            "car.lambda1",
+            "car.map"
+          ],
+          "below": "rel-oil"
+        },
+        {
+          "id": "rel-protection",
+          "title": "Engine protection and check engine",
+          "component": "traces",
+          "channels": [
+            "car.engine_protection_severity",
+            "car.engine_protection_reason_number",
+            "car.engine_protection_reason_letter",
+            "car.check_engine_light"
+          ],
+          "below": "rel-knock"
         }
       ],
       "view": {

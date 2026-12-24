@@ -313,7 +313,29 @@ class Workbench:
             limits = display.limits.get(channel.name)
             if limits is not None:
                 entry["limits"] = limits.model_dump(exclude_none=True)
+            if channel.name in display.held:
+                entry["held"] = True
+            if channel.name in display.lap_times:
+                entry["format"] = "lap_time"
             listed.append(entry)
+        # Calculated channels, where this car sends what they are made from.
+        units = {str(entry["name"]): str(entry["units"]) for entry in listed}
+        for name, rule in sorted(display.calculated.items()):
+            if rule.ratio.of not in units or rule.ratio.to not in units:
+                continue
+            listed.append(
+                {
+                    "name": name,
+                    "units": rule.units,
+                    "ratio": {
+                        "of": rule.ratio.of,
+                        "to": rule.ratio.to,
+                        "scale": rule.ratio.scale,
+                        "over_ms": rule.ratio.over_s * 1000.0,
+                        "to_at_least": rule.ratio.to_at_least,
+                    },
+                }
+            )
         return listed
 
     def conversions(self, names: Iterable[str]) -> dict[str, Conversion | None]:
@@ -407,6 +429,13 @@ class Workbench:
                     history.parameters(chosen, self.settings.vehicle, channels, from_ms, to_ms),
                 )
                 rows = await cursor.fetchall()
+                held = [c for c in channels if c in self.settings.display.held]
+                if held:
+                    cursor = await conn.execute(
+                        history.CARRY_IN_SQL,
+                        history.carry_in_parameters(self.settings.vehicle, held, from_ms),
+                    )
+                    rows = await cursor.fetchall() + rows
         except Exception as exc:  # noqa: BLE001 - reported to the page as unavailable
             logger.warning("workbench: history query failed: %s", exc)
             return _json({"error": "history unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)

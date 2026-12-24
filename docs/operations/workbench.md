@@ -35,7 +35,8 @@ corners. Sections come from the track's JSON sidecar, loaded with
 corner table.
 
 Scroll to zoom, drag to pan, double-click to go back to the newest data or the
-whole lap. A readout shows a dash when its channel has sent nothing for 30 s.
+whole lap. A readout shows a dash when its channel has sent nothing for 30 s,
+unless the channel is one that is only sent when it changes (see below).
 
 A **workbook** is a set of worksheets, saved on the pit so that every screen
 can open it. One ships with openlaps and cannot be changed: *Default*. Use
@@ -46,6 +47,7 @@ can open it. One ships with openlaps and cannot be changed: *Default*. Use
 | Live | Readouts, engine speed and pressures, the car camera and session control |
 | Lap review | One lap against a reference lap: traces, corner table, track map and g-g |
 | Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Live traces |
+| Reliability | Oil pressure per 1000 rpm, knock, lambda, manifold pressure, engine protection and the check-engine light, over 30 minutes |
 
 ## Units and limits
 
@@ -55,6 +57,26 @@ editing it:
 
 ```bash
 docker compose -f deploy/pit-compose.yaml restart workbench
+```
+
+The same file also sets:
+
+| Key | Does |
+| --- | --- |
+| `held` | Channels sent when they change and not at a rate, such as the lap number and last lap time. Their value stands until the next one |
+| `lap_times` | Channels in seconds that a readout shows as a lap time (1:24.40) |
+| `calculated` | Channels the page works out from others, named `calc.<name>` |
+
+A calculated channel is a ratio: one channel divided by another, both in the
+units shown and averaged over the same interval first. It is drawn, read out
+and compared between laps like any other channel, but only the workbench has
+it: it is not stored and alerts cannot use it.
+
+```yaml
+calculated:
+  calc.oil_pressure_per_1000_rpm:
+    units: "psi per 1000 rpm"
+    ratio: { of: car.oil_pressure, to: car.rpm, scale: 1000, over_s: 1, to_at_least: 500 }
 ```
 
 Limits are written in the units shown. They only colour the page: alerts come
@@ -76,9 +98,9 @@ Then the dashboard is removed in its own change.
 | Dashboard | Worksheet of *Default* | State |
 | --- | --- | --- |
 | Car: traces | Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
-| Car: live | Live | Engine readouts ready to try. Missing: lap number, last and best lap, fuel remaining, firing alerts |
+| Car: live | Live | Readouts ready to try, with lap number and last and best lap. Missing: fuel remaining, firing alerts |
 | Driver | Lap review | Ready to try: traces with section names, time lost, track map, g-g and the corner table |
-| Reliability | Temperatures and PDM currents are in Temperatures and pressures and Fuel and electrical | Missing: oil pressure per 1000 rpm, knock counts, protection events |
+| Reliability | Reliability | Ready to try. Knock is shown as its level, not as a count |
 | Pit wall, Strategy, Session report, System status | None | Stay in Grafana: they are tables, clocks and status, not traces |
 
 Alert rules stay in Grafana (ADR 0011).

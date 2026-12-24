@@ -125,6 +125,37 @@ LIMIT {RAW_ROW_LIMIT}
 """
 
 
+# A held channel's value stands until its next sample, so the newest sample
+# before the range is part of the answer. Bounded, so a channel that has
+# been silent for days is not searched for through every chunk.
+CARRY_IN_LOOKBACK = timedelta(hours=12)
+CARRY_IN_SQL = """
+SELECT DISTINCT ON (channel)
+       channel,
+       (extract(epoch FROM time) * 1000)::float8 AS t,
+       value::float8 AS avg,
+       value::float8 AS min,
+       value::float8 AS max
+FROM v_samples_named
+WHERE vehicle_id = %(vehicle)s
+  AND channel = ANY(%(channels)s)
+  AND time >= %(earliest)s AND time < %(start)s
+  AND value IS NOT NULL
+ORDER BY channel, time DESC
+"""
+
+
+def carry_in_parameters(vehicle: str, channels: list[str], from_ms: float) -> dict[str, object]:
+    """Bind values for `CARRY_IN_SQL`."""
+    start = datetime.fromtimestamp(from_ms / 1000.0, UTC)
+    return {
+        "vehicle": vehicle,
+        "channels": channels,
+        "earliest": start - CARRY_IN_LOOKBACK,
+        "start": start,
+    }
+
+
 def statement(chosen: HistoryPlan) -> str:
     """The SQL for a plan. Every relation named here is a stable view."""
     if chosen.source == SOURCE_MINUTE:
@@ -155,7 +186,7 @@ def shape(
     rows: list[tuple],
     conversions: Mapping[str, Conversion | None] | None = None,
 ) -> dict[str, object]:
-    """Rows in channel, time order as the per-channel arrays the page reads.
+    """Rows in time order within each channel, as the per-channel arrays the page reads.
 
     Values are put into display units by ``conversions``, by channel name.
 

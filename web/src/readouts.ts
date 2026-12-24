@@ -1,12 +1,14 @@
 // A readouts panel: one tile per channel with its value in large type,
 // coloured by the channel's limits. Shows the newest value, or the value at
 // the shared crosshair while there is one. A value that has stopped arriving
-// goes to a dash, so a tile never keeps showing a number from a silent car.
+// goes to a dash, so a tile never keeps showing a number from a silent car;
+// a channel that is only sent when it changes (a lap number) keeps its value.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { stateOf } from "./limits";
 import { openPicker } from "./picker";
 import { DELTA_CHANNEL, type Series, type Store } from "./store";
+import { formatLapTime } from "./trace";
 
 const MOST = 24;
 const REFRESH_MS = 80;
@@ -80,7 +82,8 @@ export class ReadoutsPanel implements IContentRenderer {
     remove.title = `Remove ${name}`;
     remove.onclick = () => this.removeChannel(name);
     const figure = make("div", "readout-figure");
-    figure.append(value, make("span", "readout-units", series.units));
+    // A lap time carries its own units: 1:24.40.
+    figure.append(value, make("span", "readout-units", this.store.lapTimes.has(name) ? "" : series.units));
     box.append(make("div", "readout-name", label(name)), figure, remove);
     box.title = name;
     this.element.insertBefore(box, this.add);
@@ -114,6 +117,7 @@ export class ReadoutsPanel implements IContentRenderer {
       let text = "–";
       if (!Number.isNaN(v)) {
         if (tile.name === DELTA_CHANNEL) text = `${v > 0 ? "+" : ""}${v.toFixed(3)}`;
+        else if (store.lapTimes.has(tile.name)) text = formatLapTime(v * 1000, 2);
         // A count or a switch has no unit and no fraction to show.
         else text = tile.series.units === "" && Number.isInteger(v) ? String(v) : formatReadout(v);
       }

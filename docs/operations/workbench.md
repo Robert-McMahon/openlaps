@@ -1,0 +1,82 @@
+# Workbench
+
+The workbench is a web page for looking at the car's data, at
+`http://<pit-host>:8091`. It draws every sample the pit receives, without a
+refresh interval, and compares laps by distance.
+
+It runs beside Grafana and does not replace it yet. See
+[What moves from Grafana](#what-moves-from-grafana).
+
+## Using it
+
+A **worksheet** is a set of panels that share one view and one crosshair. The
+view is one of:
+
+| View | Shows |
+| --- | --- |
+| Live | The car as data arrives, or a replay from any past time at 0.25× to 20× |
+| Time range | A fixed stretch of time, or a whole session |
+| Lap | One lap against a reference lap, by distance or by time |
+
+| Panel | Shows |
+| --- | --- |
+| Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |
+| Readouts | Up to 24 channels as large values, coloured by their limits |
+| Track map | The line driven |
+| Car camera, session control | The other pit pages, embedded |
+
+Scroll to zoom, drag to pan, double-click to go back to the newest data or the
+whole lap. A readout shows a dash when its channel has sent nothing for 30 s.
+
+A **workbook** is a set of worksheets, saved on the pit so that every screen
+can open it. Two ship with openlaps and cannot be changed: *Default* (live and
+lap review) and *Car* (readouts, driver inputs, engine, temperatures, fuel and
+electrical). Use **Save as** to make your own from either.
+
+## Units and limits
+
+`deploy/pit-config/workbench.yaml` sets the units channels are shown in and the
+values at which a readout turns amber or red. Restart the service after
+editing it:
+
+```bash
+docker compose -f deploy/pit-compose.yaml restart workbench
+```
+
+Limits are written in the units shown. They only colour the page: alerts come
+from the profile's `alarms.yaml`.
+
+## Access
+
+There is no login. Anyone on the pit network can read the car's data and save
+or delete workbooks. The service connects to the database as the read-only
+Grafana role, and refuses a WebSocket opened by a page from another site.
+
+Saved workbooks are in the `workbench-data` volume.
+
+## What moves from Grafana
+
+Grafana keeps every dashboard until its replacement has been used at an event.
+Then the dashboard is removed in its own change.
+
+| Dashboard | In the workbench | State |
+| --- | --- | --- |
+| Car: traces | *Car* workbook: driver inputs, engine, temperatures and pressures, fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
+| Car: live | *Car* workbook: car live | Engine readouts ready to try. Missing: lap number, last and best lap, fuel remaining, firing alerts |
+| Driver | *Default* workbook: lap review | Traces, time lost and track map ready to try. Missing: section names on the axis, g-g, the corner table |
+| Reliability | Temperatures and PDM currents are in the *Car* workbook | Missing: oil pressure per 1000 rpm, knock counts, protection events |
+| Pit wall, Strategy, Session report, System status | None | Stay in Grafana: they are tables, clocks and status, not traces |
+
+Alert rules stay in Grafana (ADR 0011).
+
+## Development
+
+```bash
+(cd web && npm ci && npm run build)   # and again after a front-end change
+tools/workbench_dev.sh                # against a running pit stack
+```
+
+The page is in `web/` and builds into `src/pit/workbench/static/`, which is not
+committed. The image builds it. `npm test` runs the front end's tests and
+`npm run dev` serves it with reload, passing API calls to a workbench on port
+8091.

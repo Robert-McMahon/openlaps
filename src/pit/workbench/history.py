@@ -13,8 +13,11 @@ spike narrower than a bucket still reaches the screen.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+
+from pit.workbench.display import Conversion
 
 MAX_POINTS = 4000
 MAX_CHANNELS = 32
@@ -146,8 +149,15 @@ def parameters(
     }
 
 
-def shape(chosen: HistoryPlan, channels: list[str], rows: list[tuple]) -> dict[str, object]:
+def shape(
+    chosen: HistoryPlan,
+    channels: list[str],
+    rows: list[tuple],
+    conversions: Mapping[str, Conversion | None] | None = None,
+) -> dict[str, object]:
     """Rows in channel, time order as the per-channel arrays the page reads.
+
+    Values are put into display units by ``conversions``, by channel name.
 
     Raw samples carry no ``min`` and ``max``: both equal ``avg``, and the
     page reads them so.
@@ -161,6 +171,9 @@ def shape(chosen: HistoryPlan, channels: list[str], rows: list[tuple]) -> dict[s
         columns = series.get(channel)
         if columns is None or avg is None:
             continue
+        conversion = conversions.get(channel) if conversions else None
+        if conversion is not None:
+            avg, low, high = (conversion.apply(value) for value in (avg, low, high))
         columns["t"].append(t)
         columns["avg"].append(avg)
         if spread:

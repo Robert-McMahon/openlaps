@@ -6,6 +6,7 @@
 - ``GET /api/workbooks`` and ``/api/workbooks/<id>``: the saved sets of
   worksheets (`pit.workbench.workbooks`). They are saved and deleted over
   the WebSocket, because this server's HTTP side reads no request bodies.
+- ``GET /health``: liveness, for the compose healthcheck.
 - ``/ws``: the sample feed. A page says which channels it shows and whether
   it wants them live or replayed from a past time; samples come back as the
   binary frames `pit.workbench.feed` describes.
@@ -16,6 +17,13 @@ rate the car sent it. A replay reads stored samples from TimescaleDB and
 releases them against their own capture times, in the same frames, so the
 page cannot tell the two apart. History comes from TimescaleDB through
 `pit.workbench.history`.
+
+There is no login, as with Grafana's live view: anyone on the pit network can
+read the car and save a workbook. What is refused is a WebSocket opened by a
+page from another site (`_same_origin`), because a browser on the pit network
+would otherwise let any web page it visits do the same.
+
+Values leave here in display units (`pit.workbench.display`).
 
 Nothing here writes telemetry: the database session is read-only and the
 stream consumer is ephemeral and unacknowledged. The only files written are
@@ -31,8 +39,8 @@ import mimetypes
 import os
 import time
 from array import array
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -58,6 +66,7 @@ from pit.registry_cache import (
     RegistryCache,
 )
 from pit.workbench import history
+from pit.workbench.display import Conversion, DisplayConfig, load_display
 from pit.workbench.feed import ChannelTables, ReplayPacer, append_samples
 from pit.workbench.workbooks import WorkbookError, WorkbookStore
 
@@ -123,6 +132,7 @@ class WorkbenchSettings:
     data_dir: Path
     camera_url: str
     session_control_url: str
+    display: DisplayConfig = field(default_factory=DisplayConfig)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> WorkbenchSettings:
@@ -162,6 +172,7 @@ class WorkbenchSettings:
             session_control_url=env.get(
                 "OPENLAPS_WORKBENCH_SESSION_URL", "http://{host}:8080/"
             ).strip(),
+            display=load_display(env.get("OPENLAPS_WORKBENCH_CONFIG", "").strip() or None),
         )
 
 
@@ -171,7 +182,7 @@ class Workbench:
     def __init__(self, settings: WorkbenchSettings) -> None:
         self.settings = settings
         self.cache = RegistryCache()
-        self.tables = ChannelTables(self.cache)
+        self.tables = ChannelTables(self.cache, settings.display)
         self.workbooks = WorkbookStore(settings.data_dir)
         self.nc: NatsClient | None = None
         self.js: JetStreamContext | None = None
@@ -274,30 +285,49 @@ class Workbench:
         self._last_rescan = now
         self._rescan_task = asyncio.create_task(self.scan_registries())
 
-    def channels(self) -> list[dict[str, str]]:
-        """Numeric channels of the newest registry generation, by name."""
+    def channels(self) -> list[dict[str, object]]:
+        """Numeric channels of the newest registry generation, by name, as shown."""
         generations = self.cache.generations()
         if not generations:
             return []
         registry = self.cache.registry(generations[-1])
         assert registry is not None
-        return sorted(
-            (
-                {"name": channel.name, "units": channel.units}
-                for channel in registry.channels
-                if channel.type != pb.ValueType.STRING
-            ),
-            key=lambda item: item["name"],
-        )
+        display = self.settings.display
+        listed: list[dict[str, object]] = []
+        for channel in sorted(registry.channels, key=lambda channel: channel.name):
+            if channel.type == pb.ValueType.STRING:
+                continue
+            conversion = display.conversion(channel.name, channel.units)
+            entry: dict[str, object] = {
+                "name": channel.name,
+                "units": conversion.to if conversion else channel.units,
+            }
+            limits = display.limits.get(channel.name)
+            if limits is not None:
+                entry["limits"] = limits.model_dump(exclude_none=True)
+            listed.append(entry)
+        return listed
+
+    def conversions(self, names: Iterable[str]) -> dict[str, Conversion | None]:
+        """How to show each named channel, from the newest generation that has it."""
+        display = self.settings.display
+        units: dict[str, str] = {}
+        for generation in self.cache.generations():
+            registry = self.cache.registry(generation)
+            if registry is not None:
+                units.update((channel.name, channel.units) for channel in registry.channels)
+        return {name: display.conversion(name, units.get(name, "")) for name in names}
 
     # ---- HTTP -------------------------------------------------------------
 
     async def _http(self, connection: ServerConnection, request: Request) -> Response | None:
         url = urlsplit(request.path)
         if url.path == "/ws":
+            if not _same_origin(request.headers):
+                return _json({"error": "cross-origin request denied"}, HTTPStatus.FORBIDDEN)
             return None
         try:
-            if url.path == "/healthz":
+            if url.path == "/health":
                 return _json({"status": "ok", "clients": self.clients})
             if url.path == "/api/info":
                 return _json(await self._info())
@@ -370,7 +400,7 @@ class Workbench:
         except Exception as exc:  # noqa: BLE001 - reported to the page as unavailable
             logger.warning("workbench: history query failed: %s", exc)
             return _json({"error": "history unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
-        return _json(history.shape(chosen, channels, rows))
+        return _json(history.shape(chosen, channels, rows, self.conversions(channels)))
 
     async def _rows(self, sql: str, parameters: tuple[object, ...]) -> list[tuple] | None:
         """Rows for a small lookup query, or None while the database is away."""
@@ -627,6 +657,7 @@ class _Session:
                 else:
                     position = following
                 continue
+            conversions = workbench.conversions(names)
             for channel, t_ms, value in rows:
                 wait = pacer.delay(t_ms, time.monotonic())
                 if wait > 0.005:
@@ -634,6 +665,9 @@ class _Session:
                 index = self.wanted.get(channel)
                 if index is None or len(self.buffer) > _MAX_BUFFERED_VALUES:
                     continue
+                conversion = conversions[channel]
+                if conversion is not None:
+                    value = conversion.apply(value)
                 self.buffer.extend((float(index), t_ms, value))
                 self.samples += 1
                 self.last_epoch_ms = t_ms
@@ -700,6 +734,23 @@ class _Session:
             await self.connection.send(json.dumps(value))
         except ConnectionClosed:
             pass
+
+
+def _same_origin(headers: Headers) -> bool:
+    """Whether a WebSocket was opened by this service's own page, or not by a page.
+
+    Browsers always send Origin when opening a WebSocket and do not apply the
+    same-origin rule to it themselves. Tools send none and are let through.
+    Repeated headers are refused: nothing honest sends them.
+    """
+    origins = headers.get_all("Origin")
+    if not origins:
+        return True
+    hosts = headers.get_all("Host")
+    if len(origins) != 1 or len(hosts) != 1:
+        return False
+    host = hosts[0].strip().lower()
+    return bool(host) and origins[0].strip().lower() in (f"http://{host}", f"https://{host}")
 
 
 def _utc(epoch_ms: float) -> datetime:

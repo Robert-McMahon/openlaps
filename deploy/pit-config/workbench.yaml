@@ -1,0 +1,40 @@
+# How the workbench shows channels. Restart the service after editing.
+#
+# The stream and the database keep the units the car reports; the service
+# converts what it sends to the page: shown = value * scale + offset.
+#
+#   units     conversions by the unit a channel reports (its `units` in the
+#             profile's catalog.yaml). Also used to give one name to units
+#             the DBCs spell differently, because a trace panel draws one
+#             lane per unit.
+#   channels  exceptions, by channel name; these win over `units`
+#   limits    where a readout turns amber (warn) or red (critical), in the
+#             units shown. These only colour the page. Alerts come from the
+#             profile's alarms.yaml.
+
+units:
+  K: { to: "°C", offset: -273.15 }
+  degC: { to: "°C" }
+  C: { to: "°C" }
+  kPa: { to: "psi", scale: 0.145038 }
+  Volts: { to: "V" }
+  cc: { to: "L", scale: 0.001 }
+
+channels:
+  # Gauge pressure: 0 is atmospheric, boost is positive.
+  car.map: { to: "psig", scale: 0.145038, offset: -14.69598 }
+
+limits:
+  car.rpm: { warn_above: 6500, critical_above: 7000 }
+  car.coolant_temp: { warn_above: 100, critical_above: 105 }
+  car.oil_temp: { warn_above: 115, critical_above: 125 }
+  car.gearbox_oil_temp: { warn_above: 110, critical_above: 130 }
+  car.air_temp: { warn_above: 60, critical_above: 80 }
+  car.oil_pressure: { critical_below: 30, warn_below: 45 }
+  car.fuel_pressure: { critical_below: 36, warn_below: 51 }
+  car.map: { warn_above: 17, critical_above: 23 }
+  car.lambda1: { warn_above: 1.05, critical_above: 1.15 }
+  car.battery_v: { critical_below: 11.5, warn_below: 12.5 }
+  car.fuel_level: { critical_below: 10, warn_below: 20 }
+  # 5 V with fuel in the surge tank, 0 V once it runs low.
+  car.surge_tank_switch: { critical_below: 2.5 }

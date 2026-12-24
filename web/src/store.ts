@@ -10,9 +10,12 @@
 // pixel. `tail` is every sample the feed has delivered since, at full rate.
 // The two never overlap: a history answer trims the tail to what follows it.
 
+import type { Limits } from "./limits";
+
 export interface ChannelInfo {
   name: string;
   units: string;
+  limits?: Limits;
 }
 
 export interface Info {
@@ -342,6 +345,7 @@ export class Store {
   readonly series = new Map<string, Series>();
   private readonly refs = new Map<string, number>();
   readonly units = new Map<string, string>();
+  readonly limits = new Map<string, Limits>();
   channels: ChannelInfo[] = [];
 
   span = 60_000;
@@ -378,7 +382,10 @@ export class Store {
   setInfo(info: Info, channels: ChannelInfo[]): void {
     this.serverOffset = info.server_ms - Date.now();
     this.channels = [...channels, { name: DELTA_CHANNEL, units: "s" }];
-    for (const c of this.channels) this.units.set(c.name, c.units);
+    for (const c of this.channels) {
+      this.units.set(c.name, c.units);
+      if (c.limits) this.limits.set(c.name, c.limits);
+    }
   }
 
   // ---- channels -----------------------------------------------------------

@@ -15,32 +15,41 @@ from array import array
 
 from core.pb import telemetry_pb2 as pb
 from pit.registry_cache import SUPPORTED_FORMAT_VERSIONS, RegistryCache
+from pit.workbench.display import Conversion, DisplayConfig
 
 FRAME_FIELDS = 3
 
 
+# Channel name, wire scale and offset, and how the page shows it.
+Entry = tuple[str, float, float, Conversion | None]
+
+
 class ChannelTables:
-    """Per registry generation: channel id to (name, scale, offset)."""
+    """Per registry generation: channel id to its `Entry`."""
 
-    def __init__(self, cache: RegistryCache) -> None:
+    def __init__(self, cache: RegistryCache, display: DisplayConfig | None = None) -> None:
         self._cache = cache
-        self._tables: dict[int, dict[int, tuple[str, float, float]]] = {}
+        self._display = display or DisplayConfig()
+        self._tables: dict[int, dict[int, Entry]] = {}
 
-    def table(self, registry_seq: int) -> dict[int, tuple[str, float, float]] | None:
+    def table(self, registry_seq: int) -> dict[int, Entry] | None:
         """The table for one generation, or None while that registry is unknown."""
         table = self._tables.get(registry_seq)
         if table is None:
             registry = self._cache.registry(registry_seq)
             if registry is None:
                 return None
-            table = {c.id: (c.name, c.scale, c.offset) for c in registry.channels}
+            table = {
+                c.id: (c.name, c.scale, c.offset, self._display.conversion(c.name, c.units))
+                for c in registry.channels
+            }
             self._tables[registry_seq] = table
         return table
 
 
 def append_samples(
     batch: pb.SampleBatch,
-    table: dict[int, tuple[str, float, float]],
+    table: dict[int, Entry],
     wanted: dict[str, int],
     out: array,
 ) -> int:
@@ -63,6 +72,8 @@ def append_samples(
         if entry[1] and kind != "b":
             # Fixed-point convention: physical = wire * scale + offset.
             value = value * entry[1] + entry[2]
+        if entry[3] is not None:
+            value = entry[3].apply(value)
         out.append(float(index))
         out.append(epoch + sample.t_offset_us / 1000.0)
         out.append(value)

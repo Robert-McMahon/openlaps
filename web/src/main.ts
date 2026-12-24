@@ -18,6 +18,7 @@ import {
 import "./style.css";
 import { Feed } from "./feed";
 import { MapPanel, mapPanels } from "./map";
+import { ReadoutsPanel, readoutPanels } from "./readouts";
 import { Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
 
@@ -45,10 +46,24 @@ type ViewState =
 
 type Preset = "live" | "lap" | "blank";
 
+/** A panel of a shipped worksheet, placed against one listed before it. */
+interface PanelSpec {
+  id: string;
+  title: string;
+  component: "traces" | "readouts" | "map";
+  channels?: string[];
+  below?: string;
+  right?: string;
+  width?: number;
+  height?: number;
+}
+
 interface Sheet {
   id: string;
   name: string;
   preset: Preset;
+  /** What the worksheet starts as, in place of a preset. */
+  panels?: PanelSpec[];
   view: ViewState;
   layout: unknown | null;
 }
@@ -212,6 +227,7 @@ async function main(): Promise<void> {
       if (options.name === "camera") return new FramePanel(info.camera_url);
       if (options.name === "session") return new FramePanel(info.session_control_url);
       if (options.name === "map") return new MapPanel(store);
+      if (options.name === "readouts") return new ReadoutsPanel(store);
       return new TracePanel(store);
     },
     createRightHeaderActionComponent: (group): IHeaderActionsRenderer => {
@@ -237,6 +253,14 @@ async function main(): Promise<void> {
       component: "traces",
       title: "Traces",
       params: { channels },
+      position: below(),
+    });
+  const addReadouts = () =>
+    dock.addPanel({
+      id: `readouts-${newId()}`,
+      component: "readouts",
+      title: "Readouts",
+      params: { channels: [] },
       position: below(),
     });
   const addMap = () =>
@@ -296,6 +320,29 @@ async function main(): Promise<void> {
       renderer: "always",
       position: { referencePanel: camera, direction: "below" },
     });
+  };
+
+  /** Put a worksheet's panels as they started: its own list, or its preset. */
+  const buildSheet = (sheet: Sheet) => {
+    if (!sheet.panels?.length) {
+      buildPreset(sheet.preset);
+      return;
+    }
+    dock.clear();
+    const known = new Set(store.channels.map((c) => c.name));
+    for (const spec of sheet.panels) {
+      const against = spec.below ?? spec.right;
+      dock.addPanel({
+        id: spec.id,
+        component: spec.component,
+        title: spec.title,
+        // A car without a channel gets the panel without it.
+        params: { channels: (spec.channels ?? []).filter((name) => known.has(name)) },
+        position: against ? { referencePanel: against, direction: spec.below ? "below" : "right" } : undefined,
+        initialWidth: spec.width,
+        initialHeight: spec.height,
+      });
+    }
   };
 
   // ---- the active worksheet's view ----------------------------------------
@@ -407,10 +454,10 @@ async function main(): Promise<void> {
     applyView(sheet.view);
     try {
       if (sheet.layout) dock.fromJSON(sheet.layout as Parameters<DockviewApi["fromJSON"]>[0]);
-      else buildPreset(sheet.preset);
+      else buildSheet(sheet);
     } catch (error) {
       console.warn("saved layout rejected", error);
-      buildPreset(sheet.preset);
+      buildSheet(sheet);
     }
     if (untouched && savedSignatures.has(sheet.id)) {
       // A worksheet saved without a layout is its preset: building it is not a change.
@@ -858,13 +905,14 @@ async function main(): Promise<void> {
       "div",
       { className: "group panels" },
       el("button", { textContent: "+ Traces", onclick: () => addTraces([]) }),
+      el("button", { textContent: "+ Readouts", onclick: () => addReadouts() }),
       el("button", { textContent: "+ Track map", onclick: () => addMap() }),
       el("button", { textContent: "+ Camera", onclick: () => addSingleton("camera", "Car camera") }),
       el("button", { textContent: "+ Session control", onclick: () => addSingleton("session", "Session control") }),
       el("button", {
         textContent: "Reset layout",
         title: "Put this worksheet's panels back as they started",
-        onclick: () => buildPreset(activeSheet().preset),
+        onclick: () => buildSheet(activeSheet()),
       }),
     ),
   );
@@ -885,6 +933,7 @@ async function main(): Promise<void> {
     store.ensureHistory();
     for (const panel of tracePanels) panel.draw();
     for (const panel of mapPanels) panel.draw();
+    for (const panel of readoutPanels) panel.draw();
     drawMs += (performance.now() - started - drawMs) * 0.05;
     frames++;
     requestAnimationFrame(frame);

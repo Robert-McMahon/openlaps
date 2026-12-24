@@ -4,6 +4,7 @@
 // reference lap is drawn behind the lap in a dimmed version of the same hue.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
+import { openPicker } from "./picker";
 import { DELTA_CHANNEL, HOLD_MS, type Series, type Store } from "./store";
 
 // Categorical slots in fixed order, stepped for the dark surface.
@@ -45,7 +46,14 @@ export class TracePanel implements IContentRenderer {
     add.className = "chip-add";
     add.textContent = "+ Channel";
     add.title = "Add a channel to this panel";
-    add.onclick = () => this.openPicker(add);
+    add.onclick = () =>
+      openPicker(
+        store,
+        add,
+        () => this.entries.map((e) => e.name),
+        SLOTS.length,
+        (name) => this.addChannel(name),
+      );
     this.legend.append(add);
     this.canvas = document.createElement("canvas");
     this.element.append(this.legend, this.canvas);
@@ -115,62 +123,6 @@ export class TracePanel implements IContentRenderer {
 
   private persist(): void {
     this.params?.api.updateParameters({ channels: this.entries.map((e) => e.name) });
-  }
-
-  private openPicker(anchor: HTMLElement): void {
-    const doc = this.element.ownerDocument;
-    doc.querySelector(".picker")?.remove();
-    const picker = doc.createElement("div");
-    picker.className = "picker";
-    const input = doc.createElement("input");
-    input.placeholder = this.entries.length >= SLOTS.length ? "Panel is full (8 channels)" : "Search channels";
-    input.disabled = this.entries.length >= SLOTS.length;
-    const list = doc.createElement("div");
-    list.className = "picker-list";
-    const render = () => {
-      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-      const have = new Set(this.entries.map((e) => e.name));
-      list.replaceChildren();
-      let shown = 0;
-      for (const channel of this.store.channels) {
-        if (have.has(channel.name)) continue;
-        const text = channel.name.toLowerCase();
-        if (!words.every((w) => text.includes(w))) continue;
-        if (++shown > 200) break;
-        const row = doc.createElement("button");
-        row.className = "picker-row";
-        row.textContent = channel.name;
-        const units = doc.createElement("span");
-        units.textContent = channel.units;
-        row.append(units);
-        row.onclick = () => {
-          this.addChannel(channel.name);
-          close();
-        };
-        list.append(row);
-      }
-      if (shown === 0) list.textContent = "No matching channel";
-    };
-    const close = () => {
-      picker.remove();
-      doc.removeEventListener("pointerdown", outside, true);
-    };
-    const outside = (event: Event) => {
-      if (!picker.contains(event.target as Node)) close();
-    };
-    input.oninput = render;
-    input.onkeydown = (event) => {
-      if (event.key === "Escape") close();
-      if (event.key === "Enter") (list.querySelector(".picker-row") as HTMLElement | null)?.click();
-    };
-    picker.append(input, list);
-    const box = anchor.getBoundingClientRect();
-    picker.style.left = `${Math.max(Math.min(box.left, doc.documentElement.clientWidth - 330), 4)}px`;
-    picker.style.top = `${box.bottom + 4}px`;
-    doc.body.append(picker);
-    doc.addEventListener("pointerdown", outside, true);
-    render();
-    input.focus();
   }
 
   // ---- pointer ------------------------------------------------------------
@@ -252,10 +204,11 @@ export class TracePanel implements IContentRenderer {
     const plotH = height - AXIS_HEIGHT;
     const xOf = (t: number) => GUTTER + ((t - start) / span) * plotW;
 
-    // Lanes: one per unit, in the order the units first appear.
+    // Lanes: one per unit, in the order the units first appear. Channels
+    // without one (a gear, a switch) have nothing in common: a lane each.
     const lanes = new Map<string, Entry[]>();
     for (const entry of this.entries) {
-      const key = entry.series.units;
+      const key = entry.series.units || entry.name;
       const lane = lanes.get(key);
       if (lane) lane.push(entry);
       else lanes.set(key, [entry]);
@@ -283,7 +236,7 @@ export class TracePanel implements IContentRenderer {
     for (const t of ticks.at) ctx.fillText(ticks.label(t), xOf(t), plotH + 5);
 
     let laneIndex = 0;
-    for (const [units, entries] of lanes) {
+    for (const [title, entries] of lanes) {
       const top = laneIndex * (laneH + LANE_GAP);
       laneIndex++;
       // Scale to what is visible, on round numbers so the axis holds still.
@@ -314,11 +267,9 @@ export class TracePanel implements IContentRenderer {
         ctx.fillText(formatTick(v, scale.step), GUTTER - 6, y + edge);
       }
       ctx.stroke();
-      if (units) {
-        ctx.textAlign = "left";
-        ctx.textBaseline = "top";
-        ctx.fillText(units, GUTTER + 6, top + 4);
-      }
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(title, GUTTER + 6, top + 4);
 
       ctx.save();
       ctx.beginPath();

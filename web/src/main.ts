@@ -54,6 +54,7 @@ interface PanelSpec {
   channels?: string[];
   below?: string;
   right?: string;
+  /** Its share of the docking area, from 0 to 1. */
   width?: number;
   height?: number;
 }
@@ -339,8 +340,8 @@ async function main(): Promise<void> {
         // A car without a channel gets the panel without it.
         params: { channels: (spec.channels ?? []).filter((name) => known.has(name)) },
         position: against ? { referencePanel: against, direction: spec.below ? "below" : "right" } : undefined,
-        initialWidth: spec.width,
-        initialHeight: spec.height,
+        initialWidth: spec.width && Math.round(spec.width * dock.width),
+        initialHeight: spec.height && Math.round(spec.height * dock.height),
       });
     }
   };
@@ -556,6 +557,7 @@ async function main(): Promise<void> {
   const workbookBar = el(
     "div",
     { className: "workbook" },
+    el("label", {}, "Workbook"),
     workbookSelect,
     saveButton,
     saveAsButton,
@@ -940,6 +942,9 @@ async function main(): Promise<void> {
   };
   requestAnimationFrame(frame);
 
+  // The car can be sending while every channel on this worksheet is silent.
+  let lastBatches = 0;
+  let batchAt = -Infinity;
   let lastSamples = 0;
   let lastFrames = 0;
   let lastAt = performance.now();
@@ -981,6 +986,11 @@ async function main(): Promise<void> {
       renderLapControls();
     }
 
+    if (feed.status.batches !== lastBatches) {
+      lastBatches = feed.status.batches;
+      batchAt = now;
+    }
+
     let text: string;
     let ok = feed.status.connected && !feed.status.error;
     if (performance.now() < noticeUntil) text = notice;
@@ -991,6 +1001,7 @@ async function main(): Promise<void> {
     else if (store.mode === "paused") text = "Replay paused";
     else if (store.mode === "replay") text = `Replay ${store.rate}×`;
     else if (rate > 0) text = "Live";
+    else if (now - batchAt < 5_000) text = "Live: nothing from these channels";
     else {
       text = "Live: no data arriving";
       ok = false;

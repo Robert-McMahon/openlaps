@@ -10,12 +10,14 @@ export interface FeedStatus {
   connected: boolean;
   epoch_ms: number;
   server_ms: number;
+  /** Batches received from the car on this connection, whatever they hold. */
+  batches: number;
   dropped: number;
   error: string;
 }
 
 export class Feed {
-  status: FeedStatus = { connected: false, epoch_ms: 0, server_ms: 0, dropped: 0, error: "" };
+  status: FeedStatus = { connected: false, epoch_ms: 0, server_ms: 0, batches: 0, dropped: 0, error: "" };
   private socket: WebSocket | null = null;
   private names: string[] = [];
   private nextRef = 1;

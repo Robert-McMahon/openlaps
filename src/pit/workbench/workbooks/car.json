@@ -42,7 +42,7 @@
             "car.throttle_pos"
           ],
           "below": "live-readouts",
-          "height": 620
+          "height": 0.62
         },
         {
           "id": "live-oil",

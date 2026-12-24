@@ -6,15 +6,257 @@
     {
       "id": "live",
       "name": "Live",
-      "preset": "live",
-      "view": { "kind": "live", "span": 60000 },
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "live-readouts",
+          "title": "Readouts",
+          "component": "readouts",
+          "channels": [
+            "car.rpm",
+            "car.gear",
+            "car.vehicle_speed",
+            "car.throttle_pos",
+            "car.brake_pedal_switch",
+            "car.oil_pressure",
+            "car.oil_temp",
+            "car.coolant_temp",
+            "car.fuel_pressure",
+            "car.map",
+            "car.lambda1",
+            "car.battery_v",
+            "car.gearbox_oil_temp",
+            "car.air_temp",
+            "car.fuel_level",
+            "car.surge_tank_switch",
+            "timing.lap_elapsed",
+            "timing.delta_best"
+          ]
+        },
+        {
+          "id": "camera",
+          "title": "Car camera",
+          "component": "camera",
+          "right": "live-readouts",
+          "width": 0.26
+        },
+        {
+          "id": "session",
+          "title": "Session control",
+          "component": "session",
+          "below": "camera"
+        },
+        {
+          "id": "live-engine",
+          "title": "Engine speed and throttle",
+          "component": "traces",
+          "channels": [
+            "car.rpm",
+            "car.throttle_pos"
+          ],
+          "below": "live-readouts",
+          "height": 0.62
+        },
+        {
+          "id": "live-oil",
+          "title": "Oil and fuel pressure",
+          "component": "traces",
+          "channels": [
+            "car.oil_pressure",
+            "car.fuel_pressure"
+          ],
+          "right": "live-engine"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 60000
+      },
       "layout": null
     },
     {
       "id": "lap-review",
       "name": "Lap review",
       "preset": "lap",
-      "view": { "kind": "lap", "session": "", "lap": null, "ref": "fastest", "axis": "distance" },
+      "view": {
+        "kind": "lap",
+        "session": "",
+        "lap": null,
+        "ref": "fastest",
+        "axis": "distance"
+      },
+      "layout": null
+    },
+    {
+      "id": "driver-inputs",
+      "name": "Driver inputs",
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "inputs-throttle",
+          "title": "Pedal and throttle",
+          "component": "traces",
+          "channels": [
+            "car.accel_pedal_pos",
+            "car.throttle_pos"
+          ]
+        },
+        {
+          "id": "inputs-brake",
+          "title": "Brake and gear",
+          "component": "traces",
+          "channels": [
+            "car.brake_pedal_switch",
+            "car.gear"
+          ],
+          "below": "inputs-throttle"
+        },
+        {
+          "id": "inputs-speed",
+          "title": "Speed and engine speed",
+          "component": "traces",
+          "channels": [
+            "car.vehicle_speed",
+            "car.rpm"
+          ],
+          "below": "inputs-brake"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 300000
+      },
+      "layout": null
+    },
+    {
+      "id": "engine",
+      "name": "Engine",
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "engine-load",
+          "title": "Engine speed, throttle and boost",
+          "component": "traces",
+          "channels": [
+            "car.rpm",
+            "car.throttle_pos",
+            "car.map"
+          ]
+        },
+        {
+          "id": "engine-mixture",
+          "title": "Lambda and knock",
+          "component": "traces",
+          "channels": [
+            "car.lambda1",
+            "car.knock_level1"
+          ],
+          "below": "engine-load"
+        },
+        {
+          "id": "engine-water",
+          "title": "Water injection pump",
+          "component": "traces",
+          "channels": [
+            "car.water_injection_pump_current"
+          ],
+          "below": "engine-mixture"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 300000
+      },
+      "layout": null
+    },
+    {
+      "id": "temps-pressures",
+      "name": "Temperatures and pressures",
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "fluids-temps",
+          "title": "Temperatures",
+          "component": "traces",
+          "channels": [
+            "car.coolant_temp",
+            "car.oil_temp",
+            "car.gearbox_oil_temp",
+            "car.air_temp"
+          ]
+        },
+        {
+          "id": "fluids-pressures",
+          "title": "Oil and fuel pressure",
+          "component": "traces",
+          "channels": [
+            "car.oil_pressure",
+            "car.fuel_pressure"
+          ],
+          "below": "fluids-temps"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 1800000
+      },
+      "layout": null
+    },
+    {
+      "id": "fuel-electrical",
+      "name": "Fuel and electrical",
+      "preset": "blank",
+      "panels": [
+        {
+          "id": "fuel-level",
+          "title": "Fuel",
+          "component": "traces",
+          "channels": [
+            "car.fuel_level",
+            "car.fuel_total_used",
+            "car.surge_tank_switch"
+          ]
+        },
+        {
+          "id": "power-circuits",
+          "title": "PDM circuits",
+          "component": "traces",
+          "channels": [
+            "car.pd16_total_current",
+            "car.thermo_fan_1_current",
+            "car.ign_coils_current",
+            "car.head_light_current"
+          ],
+          "right": "fuel-level"
+        },
+        {
+          "id": "power-pumps",
+          "title": "PDM pumps",
+          "component": "traces",
+          "channels": [
+            "car.fuel_pump_current",
+            "car.lift_pump_current",
+            "car.gearbox_pump_current",
+            "car.cam_scavenge_pump_current",
+            "car.power_steering_pump_1_current",
+            "car.power_steering_pump_2_current"
+          ],
+          "below": "power-circuits"
+        },
+        {
+          "id": "power-battery",
+          "title": "Battery",
+          "component": "traces",
+          "channels": [
+            "car.battery_v"
+          ],
+          "below": "fuel-level"
+        }
+      ],
+      "view": {
+        "kind": "live",
+        "span": 1800000
+      },
       "layout": null
     }
   ]

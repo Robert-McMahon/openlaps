@@ -1,19 +1,21 @@
 // A track map panel: the car's line over the stretch the worksheet shows.
 //
 // In a lap view it draws the whole lap with the stretch in view at full
-// strength, and the reference lap in grey. In a time view it draws the line
+// strength, the reference lap in its own colour, and each corner named
+// beside the track. In a time view it draws the line
 // for the visible time range. The shared crosshair is a dot on each line,
 // and pointing at the line moves the crosshair to that place.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { LAT_CHANNEL, LON_CHANNEL, type LapData, type Series, type Store } from "./store";
-import { SLOTS } from "./trace";
+import { LAP, REFERENCE } from "./trace";
 
-const LINE = SLOTS[0];
-const REFERENCE = "#8f8f8f";
+const LINE = LAP;
+const LABEL_OFFSET_PX = 15;
 const SURFACE = "#191919";
 const TEXT_SECONDARY = "#9c9c9c";
-const PADDING = 18;
+// Room for the corner names outside the line.
+const PADDING = 28;
 // A stationary car must not be magnified until receiver noise fills the panel.
 const MIN_EXTENT_M = 60;
 const METRES_PER_DEGREE = 111_320;
@@ -271,7 +273,7 @@ export class MapPanel implements IContentRenderer {
 
     if (reference && reference.n > 1) {
       ctx.strokeStyle = REFERENCE;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 2;
       stroke(0,
         reference.n - 1,
         (i) => xOf(reference.lon[i]),
@@ -290,6 +292,8 @@ export class MapPanel implements IContentRenderer {
     }
     ctx.lineWidth = 2;
     stroke(lapView ? first : 0, lapView ? last : main.n - 1, (i) => px[i], (i) => py[i]);
+
+    if (lapView) this.nameCorners(ctx, main, px, py);
 
     const dot = (x: number, y: number, colour: string, radius: number) => {
       ctx.beginPath();
@@ -312,6 +316,69 @@ export class MapPanel implements IContentRenderer {
     } else if (!lapView && store.kind === "live") {
       // Where the car is now.
       dot(px[main.n - 1], py[main.n - 1], LINE, 5);
+    }
+  }
+
+  /** Each corner's name beside the middle of it, on the outside of the bend. */
+  private nameCorners(ctx: CanvasRenderingContext2D, line: Line, px: Float32Array, py: Float32Array): void {
+    const named = new Set<string>();
+    const placed: [number, number, number, number][] = [];
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = TEXT_SECONDARY;
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < line.n; i++) {
+      cx += px[i] / line.n;
+      cy += py[i] / line.n;
+    }
+    for (const stretch of this.store.stretches()) {
+      if (stretch.kind !== "corner" || named.has(stretch.name)) continue;
+      const from = Math.max(indexAt(line, stretch.from), 0);
+      const to = Math.max(indexAt(line, stretch.to), 0);
+      const mid = Math.max(indexAt(line, (stretch.from + stretch.to) / 2), 0);
+      if (to <= from) continue;
+      // Square to the track, on the outside of the bend: the side away from
+      // the chord joining the corner's ends. For a corner too gentle to
+      // tell, the side away from the middle of the circuit.
+      let nx = -(py[to] - py[from]);
+      let ny = px[to] - px[from];
+      const length = Math.hypot(nx, ny);
+      if (length < 1) continue;
+      nx /= length;
+      ny /= length;
+      let outX = px[mid] - (px[from] + px[to]) / 2;
+      let outY = py[mid] - (py[from] + py[to]) / 2;
+      if (Math.hypot(outX, outY) < 3) {
+        outX = px[mid] - cx;
+        outY = py[mid] - cy;
+      }
+      if (nx * outX + ny * outY < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const half = ctx.measureText(stretch.name).width / 2 + 2;
+      const canvasW = ctx.canvas.clientWidth;
+      const canvasH = ctx.canvas.clientHeight;
+      // The outside first; the inside if another name is already there.
+      let box: [number, number, number, number] | null = null;
+      let x = 0;
+      let y = 0;
+      for (const side of [1, -1]) {
+        x = Math.min(Math.max(px[mid] + side * nx * LABEL_OFFSET_PX, half), canvasW - half);
+        y = Math.min(Math.max(py[mid] + side * ny * LABEL_OFFSET_PX, 8), canvasH - 8);
+        const tried: [number, number, number, number] = [x - half, y - 7, x + half, y + 7];
+        if (!placed.some((b) => tried[0] < b[2] && tried[2] > b[0] && tried[1] < b[3] && tried[3] > b[1])) {
+          box = tried;
+          break;
+        }
+      }
+      // A name that would sit on another either side is left out.
+      if (!box) continue;
+      placed.push(box);
+      named.add(stretch.name);
+      ctx.fillText(stretch.name, x, y);
     }
   }
 

@@ -53,7 +53,7 @@ type Preset = "live" | "lap" | "blank";
 interface PanelSpec {
   id: string;
   title: string;
-  component: "traces" | "readouts" | "map" | "gg" | "corners";
+  component: "traces" | "readouts" | "map" | "gg" | "corners" | "camera" | "session";
   channels?: string[];
   below?: string;
   right?: string;
@@ -382,6 +382,8 @@ async function main(): Promise<void> {
         title: spec.title,
         // A car without a channel gets the panel without it.
         params: { channels: (spec.channels ?? []).filter((name) => known.has(name)) },
+        // Another page in a frame would reload each time its tab was shown.
+        renderer: spec.component === "camera" || spec.component === "session" ? "always" : undefined,
         position: against ? { referencePanel: against, direction: spec.below ? "below" : "right" } : undefined,
         initialWidth: spec.width && Math.round(spec.width * dock.width),
         initialHeight: spec.height && Math.round(spec.height * dock.height),

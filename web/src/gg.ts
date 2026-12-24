@@ -2,20 +2,19 @@
 // point per tenth of a second over the stretch the worksheet shows.
 //
 // In a lap view it draws the whole lap faintly with the stretch in view at
-// full strength, and the reference lap in grey. A fuller, rounder shape means
+// full strength, and the reference lap in its own colour. A fuller, rounder shape means
 // more of the tyre is being used, most of all braking and turning at once.
 // The shared crosshair is a ring at that moment's g.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { indexAt, pairG, reach, tenths, type Cloud } from "./cloud";
 import type { LapData, Series, Store } from "./store";
-import { SLOTS } from "./trace";
+import { LAP, REFERENCE } from "./trace";
 
 export const LATERAL_CHANNEL = "fused.accel_lat";
 export const LONGITUDINAL_CHANNEL = "fused.accel_long";
 
-const POINT = SLOTS[0];
-const REFERENCE = "#8f8f8f";
+const POINT = LAP;
 const GRID = "#2c2c2c";
 const AXIS = "#4a4a4a";
 const SURFACE = "#191919";

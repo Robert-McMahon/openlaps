@@ -21,6 +21,8 @@ has not yet been validated, and what does not exist.
 - TimescaleDB migrations, ingestion and stable query views.
 - Live decoding, timing extrapolation and session control.
 - Pit monitoring, watch models, strategy state and field timing ingestion.
+- Workbench: a web page of full-rate traces, readouts, track map and lap
+  comparison.
 - Grafana dashboards, alert ledger, annunciator, ntfy and Discord fan-out.
 - Car camera streaming and recording, and remote ECU tuning over USB/IP.
 - Radxa X4 and Luckfox Omni3576 vehicle targets.
@@ -32,6 +34,7 @@ has not yet been validated, and what does not exist.
   a rate limit that adds no loss or jitter. They have not been run over a
   radio at a track.
 - A cellular link has not been tested.
+- The workbench has not been used at an event.
 - Dropout testing under the commissioning conditions remains outstanding.
 - On-car watch false-positive acceptance remains outstanding.
 - The critical alert path has a 10-second Grafana evaluation floor; an

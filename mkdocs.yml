@@ -31,6 +31,7 @@ nav:
       - Verify the stack: operations/verification.md
       - NATS security: operations/nats-security.md
       - Dashboard maintenance: operations/dashboards.md
+      - Workbench: operations/workbench.md
       - Timing feed fallbacks: operations/timing-feed.md
       - Remote ECU tuning: operations/remote-ecu.md
       - Commissioning: CUTOVER_RUNBOOK.md

@@ -44,6 +44,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked && cp target/release/openlaps-link /openlaps-link
 
+# The workbench's web page (web/): plain files, served by the
+# openlaps-workbench service from inside the package.
+FROM node:22-slim AS web
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/public ./public
+COPY web/src ./src
+COPY web/test ./test
+RUN npm run build
+
+
 FROM python:3.13-slim AS runtime
 
 # libpq for psycopg's binary wheel is already vendored; nothing else is
@@ -69,6 +82,7 @@ WORKDIR /app
 
 COPY --from=build --chown=openlaps:openlaps /app/.venv /app/.venv
 COPY --from=build --chown=openlaps:openlaps /app/src /app/src
+COPY --from=web --chown=openlaps:openlaps /build/src/pit/workbench/static /app/src/pit/workbench/static
 
 # Deploy-time helpers that are not part of the wheel: the pit stream
 # provisioner is run once at bring-up, by hand or by the compose one-shot.

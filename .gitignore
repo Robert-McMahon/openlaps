@@ -48,3 +48,7 @@ site/
 rust/canfast/target/
 rust/canfast/dist/
 rust/link/target/
+
+# Workbench front end: dependencies and build output (web/, npm run build)
+web/node_modules/
+src/pit/workbench/static/

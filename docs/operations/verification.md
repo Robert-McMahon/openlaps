@@ -34,7 +34,7 @@ journalctl -u openlaps-link --since -2min   # on the vehicle
 ## Application health
 
 ```bash
-for port in 8080 8081 8082 8083 8084 8085 8086 8088 8089 8090; do
+for port in 8080 8081 8082 8083 8084 8085 8086 8088 8089 8090 8091; do
   printf '%s ' "$port"
   curl -fsS "http://127.0.0.1:$port/health" || true
   printf '\n'
@@ -58,6 +58,7 @@ Port `8083` may be unavailable when NTRIP is intentionally disabled.
 | 8088 | strategy |
 | 8089 | timing-feed |
 | 8090 | watch |
+| 8091 | workbench |
 
 ## Decode and storage
 

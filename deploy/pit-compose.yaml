@@ -1,4 +1,4 @@
-# Pit stack: infrastructure, setup jobs, Grafana, and ten application services.
+# Pit stack: infrastructure, setup jobs, Grafana, and eleven application services.
 #
 #     docker compose -f deploy/pit-compose.yaml up -d
 #
@@ -557,6 +557,47 @@ services:
 
   # --- read surface ---------------------------------------------------------
 
+  workbench:
+    # Traces, readouts, track map and lap comparison in one page, on :8091
+    # (docs/operations/workbench.md).
+    <<: *openlaps-image
+    command: ["openlaps-workbench"]
+    # No `env_file`, for the same reason as grafana below: it only reads, so
+    # it is given the read-only database role and never sees the .env that
+    # holds the owner's password. Every variable it uses is listed here.
+    environment:
+      OPENLAPS_VEHICLE_ID: ${OPENLAPS_VEHICLE_ID:-example-club-racer}
+      OPENLAPS_NATS_URL: ${OPENLAPS_NATS_URL:-nats://nats:4222}
+      OPENLAPS_LIVE_STREAM: ${OPENLAPS_LIVE_STREAM:-TELE_VEHICLE}
+      OPENLAPS_WORKBENCH_HOST: 0.0.0.0
+      OPENLAPS_WORKBENCH_PORT: "8091"
+      OPENLAPS_WORKBENCH_CONFIG: /config/workbench.yaml
+      OPENLAPS_WORKBENCH_DATA: /data
+      TIMESCALE_HOST: ${TIMESCALE_HOST:-timescaledb}
+      TIMESCALE_PORT: "5432"
+      TIMESCALE_DB: ${TIMESCALE_DB:-openlaps}
+      TIMESCALE_USER: ${GRAFANA_DB_USER:-grafana_ro}
+      TIMESCALE_PASSWORD: ${GRAFANA_DB_PASSWORD:?set GRAFANA_DB_PASSWORD in .env}
+    volumes:
+      # Saved workbooks. The image's /data belongs to the service's user, and
+      # a new named volume takes that over.
+      - workbench-data:/data
+      - ./pit-config:/config:ro
+    ports:
+      - "8091:8091"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-streams:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+
   grafana:
     # Pinned, never `latest`. A Grafana minor bump can change panel schema,
     # and discovering that from a restart in the pit lane is not a thing
@@ -783,4 +824,5 @@ volumes:
   session-data:
   timing-feed-data:
   grafana-data:
+  workbench-data:
   ntfy-cache:

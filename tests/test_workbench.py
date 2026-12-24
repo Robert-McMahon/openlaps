@@ -1,0 +1,475 @@
+"""The workbench: history planning, frames, pacing, display units, access and the service."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket as sockets
+import urllib.request
+from array import array
+from pathlib import Path
+
+import nats
+import psycopg
+import pytest
+import yaml
+from psycopg.conninfo import make_conninfo
+from websockets.asyncio.client import connect
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+
+from core.config import load_profile
+from core.pb import telemetry_pb2 as pb
+from pit.db.migrate import apply_migrations
+from pit.registry_cache import (
+    MSG_TYPE_HEADER,
+    MSG_TYPE_REGISTRY,
+    REGISTRY_SOURCE_CLASS,
+    RegistryCache,
+)
+from pit.workbench import history
+from pit.workbench.display import DisplayConfig, DisplayConfigError, load_display
+from pit.workbench.feed import ChannelTables, ReplayPacer, append_samples
+from pit.workbench.service import WorkbenchSettings, _same_origin, run_service
+from pit.workbench.workbooks import SHIPPED_DIR, WorkbookError, WorkbookStore
+
+REPO = Path(__file__).resolve().parents[1]
+VEHICLE = "example-club-racer"
+
+
+def _free_port() -> int:
+    with sockets.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.mark.parametrize(
+    ("span_ms", "source", "bucket_ms"),
+    [
+        (10_000, history.SOURCE_RAW, 0.0),
+        (300_000, history.SOURCE_RAW_BUCKETED, 200.0),
+        (3_600_000, history.SOURCE_SECOND, 3_000),
+        (36 * 3_600_000, history.SOURCE_MINUTE, 120_000),
+    ],
+)
+def test_history_plan_picks_the_coarsest_relation_that_fills_the_screen(span_ms, source, bucket_ms):
+    chosen = history.plan(0, span_ms, 1500)
+    assert (chosen.source, chosen.bucket_ms) == (source, bucket_ms)
+
+
+def test_history_plan_rejects_an_empty_range_and_absurd_point_counts():
+    with pytest.raises(ValueError):
+        history.plan(10, 10, 100)
+    with pytest.raises(ValueError):
+        history.plan(0, 1000, history.MAX_POINTS + 1)
+
+
+def test_history_shape_groups_rows_by_channel_and_keeps_asked_for_empties():
+    chosen = history.HistoryPlan(history.SOURCE_SECOND, 1000)
+    rows = [
+        ("car.rpm", 1000.0, 3000.0, 2900.0, 3100.0),
+        ("car.rpm", 2000.0, 3200.0, 3150.0, 3300.0),
+    ]
+    body = history.shape(chosen, ["car.rpm", "car.map"], rows)
+    assert body["series"]["car.rpm"] == {
+        "t": [1000.0, 2000.0],
+        "avg": [3000.0, 3200.0],
+        "min": [2900.0, 3150.0],
+        "max": [3100.0, 3300.0],
+    }
+    assert body["series"]["car.map"]["t"] == []
+
+
+def test_history_shape_sends_raw_samples_without_a_spread():
+    chosen = history.HistoryPlan(history.SOURCE_RAW, 0.0)
+    body = history.shape(chosen, ["car.rpm"], [("car.rpm", 1000.0, 3000.0, 3000.0, 3000.0)])
+    assert body["series"]["car.rpm"] == {"t": [1000.0], "avg": [3000.0]}
+
+
+def test_lap_detail_is_every_sample_for_an_ordinary_lap():
+    chosen = history.plan_detail(0, 90_000, 24)
+    assert chosen == history.HistoryPlan(history.SOURCE_RAW, 0.0)
+
+
+def test_lap_detail_buckets_a_long_lap_to_stay_under_the_row_limit():
+    # A half-hour lap under a red flag, at up to 100 Hz on 24 channels.
+    span_ms = 30 * 60_000
+    chosen = history.plan_detail(0, span_ms, 24)
+    assert chosen.source == history.SOURCE_RAW_BUCKETED
+    assert chosen.bucket_ms >= 20.0
+    assert span_ms / chosen.bucket_ms * 24 <= history.RAW_ROW_LIMIT
+
+
+def test_lap_detail_rejects_an_empty_range():
+    with pytest.raises(ValueError):
+        history.plan_detail(10, 10, 3)
+
+
+def _registry() -> pb.ChannelRegistry:
+    registry = pb.ChannelRegistry(registry_seq=7)
+    registry.channels.add(id=1, name="car.rpm", type=pb.ValueType.UINT)
+    registry.channels.add(
+        id=2, name="car.coolant_temp", type=pb.ValueType.UINT, scale=0.1, offset=-40
+    )
+    registry.channels.add(id=3, name="car.brake_pedal_switch", type=pb.ValueType.BOOL)
+    registry.channels.add(id=4, name="lap.driver", type=pb.ValueType.STRING)
+    return registry
+
+
+def test_append_samples_sends_only_wanted_numeric_channels_in_physical_units():
+    cache = RegistryCache()
+    cache.add_registry(_registry())
+    table = ChannelTables(cache).table(7)
+    batch = pb.SampleBatch(registry_seq=7, batch_epoch_unix_ms=1_000_000, format_version=1)
+    batch.samples.add(channel_id=1, t_offset_us=5_000, u=4200)
+    batch.samples.add(channel_id=2, t_offset_us=6_000, u=1300)
+    batch.samples.add(channel_id=3, t_offset_us=7_000, b=True)
+    batch.samples.add(channel_id=4, t_offset_us=8_000, s="Jake")
+    out = array("d")
+    wanted = {"car.coolant_temp": 0, "car.brake_pedal_switch": 1, "lap.driver": 2}
+
+    assert append_samples(batch, table, wanted, out) == 2
+    assert list(out) == [0.0, 1_000_006.0, pytest.approx(90.0), 1.0, 1_000_007.0, 1.0]
+
+
+def test_channel_tables_wait_for_an_unknown_generation():
+    assert ChannelTables(RegistryCache()).table(3) is None
+
+
+def test_replay_pacer_follows_capture_time_at_the_chosen_rate():
+    pacer = ReplayPacer(rate=5.0)
+    assert pacer.delay(10_000.0, now_mono=100.0) == 0.0
+    assert pacer.delay(11_000.0, now_mono=100.0) == pytest.approx(0.2)
+    assert pacer.delay(12_000.0, now_mono=100.3) == pytest.approx(0.1)
+
+
+def test_replay_pacer_skips_a_silence_and_does_not_race_after_falling_behind():
+    pacer = ReplayPacer(rate=1.0, max_gap_ms=5_000.0)
+    pacer.delay(10_000.0, now_mono=0.0)
+    # The car was off for an hour: play on at once.
+    assert pacer.delay(3_610_000.0, now_mono=1.0) == 0.0
+    assert pacer.delay(3_611_000.0, now_mono=1.0) == pytest.approx(1.0)
+    # The host stalled for five seconds: resume from here, not five seconds late.
+    assert pacer.delay(3_612_000.0, now_mono=8.0) == 0.0
+    assert pacer.delay(3_612_500.0, now_mono=8.0) == pytest.approx(0.5)
+
+
+def _workbook(name: str = "Race engineer") -> dict:
+    return {"name": name, "active": "a", "sheets": [{"id": "a", "name": "Live"}]}
+
+
+def test_shipped_workbooks_are_listed_first_and_read_only(tmp_path):
+    store = WorkbookStore(tmp_path)
+    store.save("zebra", _workbook("Zebra"))
+    listed = store.list()
+    assert listed == [
+        {"id": "car", "name": "Car", "readonly": True},
+        {"id": "default", "name": "Default", "readonly": True},
+        {"id": "zebra", "name": "Zebra", "readonly": False},
+    ]
+    default = store.load("default")
+    assert default is not None and default["readonly"] is True and default["sheets"]
+
+
+def test_workbook_round_trips_and_can_be_deleted(tmp_path):
+    store = WorkbookStore(tmp_path / "not-made-yet")
+    store.save("race-engineer", _workbook())
+    loaded = store.load("race-engineer")
+    assert loaded is not None
+    assert (loaded["name"], loaded["readonly"], loaded["sheets"]) == (
+        "Race engineer",
+        False,
+        [{"id": "a", "name": "Live"}],
+    )
+    store.delete("race-engineer")
+    assert store.load("race-engineer") is None
+
+
+@pytest.mark.parametrize("workbook_id", ["../escape", "Upper", "", "a" * 65, "a/b"])
+def test_workbook_ids_that_could_leave_the_directory_are_refused(tmp_path, workbook_id):
+    store = WorkbookStore(tmp_path)
+    with pytest.raises(WorkbookError):
+        store.save(workbook_id, _workbook())
+    with pytest.raises(WorkbookError):
+        store.load(workbook_id)
+
+
+def test_shipped_workbooks_cannot_be_changed_or_deleted(tmp_path):
+    store = WorkbookStore(tmp_path)
+    with pytest.raises(WorkbookError):
+        store.save("default", _workbook())
+    with pytest.raises(WorkbookError):
+        store.delete("default")
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        [],
+        {"name": "", "sheets": [{"id": "a"}]},
+        {"name": "No sheets", "sheets": []},
+        {"name": "Bad sheet", "sheets": [{"name": "no id"}]},
+        {"name": "Huge", "sheets": [{"id": "a", "layout": "x" * 600_000}]},
+    ],
+)
+def test_malformed_workbooks_are_refused(tmp_path, document):
+    with pytest.raises(WorkbookError):
+        WorkbookStore(tmp_path).save("mine", document)
+
+
+# ---- display units and limits -----------------------------------------------
+
+
+def _display() -> DisplayConfig:
+    return load_display(REPO / "deploy/pit-config/workbench.yaml")
+
+
+def test_the_deployed_display_file_converts_what_the_example_car_reports():
+    display = _display()
+    assert display.conversion("car.coolant_temp", "K").apply(373.15) == pytest.approx(100.0)
+    assert display.conversion("car.oil_pressure", "kPa").apply(400.0) == pytest.approx(58.0152)
+    boost = display.conversion("car.map", "kPa")
+    assert boost.to != "psi", "gauge and absolute pressure must not share a lane"
+    assert boost.apply(101.325) == pytest.approx(0.0, abs=1e-4)
+    assert display.conversion("car.rpm", "RPM") is None
+
+
+def test_every_limit_and_exception_names_a_catalog_channel():
+    display = _display()
+    catalog = load_profile(REPO / "profiles/example-club-racer").catalog.channels
+    assert set(display.limits) | set(display.channels) <= set(catalog)
+
+
+def test_the_shipped_car_workbook_names_catalog_channels():
+    catalog = set(load_profile(REPO / "profiles/example-club-racer").catalog.channels)
+    document = json.loads((SHIPPED_DIR / "car.json").read_text())
+    for sheet in document["sheets"]:
+        placed: set[str] = set()
+        for panel in sheet["panels"]:
+            against = panel.get("below") or panel.get("right")
+            assert against is None or against in placed, f"{panel['id']} is placed before {against}"
+            placed.add(panel["id"])
+            # timing.* comes from the vehicle's lap timing, not the catalog.
+            named = {c for c in panel["channels"] if not c.startswith("timing.")}
+            assert named <= catalog, f"{sheet['id']}/{panel['id']}: {named - catalog}"
+            assert len(panel["channels"]) <= (24 if panel["component"] == "readouts" else 8)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "limits: { car.rpm: { warn_above: 7000, critical_above: 6500 } }",
+        "limits: { car.rpm: {} }",
+        'units: { K: { to: "°C", scale: -1 } }',
+        "colours: {}",
+        "units: [",
+    ],
+)
+def test_a_display_file_that_makes_no_sense_stops_the_service(tmp_path, text):
+    path = tmp_path / "workbench.yaml"
+    path.write_text(text)
+    with pytest.raises(DisplayConfigError):
+        load_display(path)
+
+
+def test_live_samples_and_history_show_the_same_value():
+    cache = RegistryCache()
+    registry = pb.ChannelRegistry(registry_seq=1)
+    registry.channels.add(
+        id=1, name="car.coolant_temp", units="K", type=pb.ValueType.UINT, scale=0.1
+    )
+    cache.add_registry(registry)
+    display = _display()
+    batch = pb.SampleBatch(registry_seq=1, batch_epoch_unix_ms=0, format_version=1)
+    batch.samples.add(channel_id=1, t_offset_us=0, u=3631)
+    out = array("d")
+    append_samples(batch, ChannelTables(cache, display).table(1), {"car.coolant_temp": 0}, out)
+    stored = history.shape(
+        history.HistoryPlan(history.SOURCE_SECOND, 1000),
+        ["car.coolant_temp"],
+        [("car.coolant_temp", 0.0, 363.1, 362.1, 364.1)],
+        {"car.coolant_temp": display.conversion("car.coolant_temp", "K")},
+    )["series"]["car.coolant_temp"]
+    assert out[2] == pytest.approx(89.95)
+    assert (stored["avg"], stored["min"], stored["max"]) == (
+        [pytest.approx(89.95)],
+        [pytest.approx(88.95)],
+        [pytest.approx(90.95)],
+    )
+
+
+# ---- who may open the WebSocket ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("origins", "hosts", "allowed"),
+    [
+        ([], ["pit:8091"], True),
+        (["http://pit:8091"], ["pit:8091"], True),
+        (["http://PIT:8091"], ["pit:8091"], True),
+        (["https://pit.example"], ["pit.example"], True),
+        (["http://evil.example"], ["pit:8091"], False),
+        (["http://pit:3000"], ["pit:8091"], False),
+        (["null"], ["pit:8091"], False),
+        (["http://pit:8091", "http://evil.example"], ["pit:8091"], False),
+        (["http://pit:8091"], [], False),
+    ],
+)
+def test_only_the_services_own_page_may_open_the_websocket(origins, hosts, allowed):
+    headers = Headers([("Origin", o) for o in origins] + [("Host", h) for h in hosts])
+    assert _same_origin(headers) is allowed
+
+
+# ---- deployment ---------------------------------------------------------------
+
+
+def test_the_deployed_service_holds_only_the_read_only_database_role():
+    compose = yaml.safe_load((REPO / "deploy/pit-compose.yaml").read_text())
+    service = compose["services"]["workbench"]
+    assert "env_file" not in service, "the pit's .env holds the owner's password"
+    environment = service["environment"]
+    assert environment["TIMESCALE_USER"].startswith("${GRAFANA_DB_USER")
+    assert environment["TIMESCALE_PASSWORD"].startswith("${GRAFANA_DB_PASSWORD")
+    assert not any("TIMESCALE_PASSWORD" in str(value) for value in environment.values())
+    assert "workbench-data:/data" in service["volumes"]
+    assert "workbench-data" in compose["volumes"]
+
+
+# ---- the whole service against a real broker and database ----------------------
+
+
+T0_MS = 1_790_000_000_000
+
+
+def _telemetry_registry() -> pb.ChannelRegistry:
+    registry = pb.ChannelRegistry(registry_seq=1, vehicle_id=VEHICLE)
+    registry.channels.add(id=1, name="car.rpm", units="RPM", type=pb.ValueType.UINT)
+    registry.channels.add(id=2, name="car.coolant_temp", units="K", type=pb.ValueType.DOUBLE)
+    return registry
+
+
+def _seed_samples(conn: psycopg.Connection) -> None:
+    conn.execute(
+        "INSERT INTO channels (vehicle_id, name, units, value_type) "
+        "VALUES (%s, 'car.rpm', 'RPM', 1), (%s, 'car.coolant_temp', 'K', 1)",
+        (VEHICLE, VEHICLE),
+    )
+    conn.execute(
+        "INSERT INTO samples (time, channel_key, value) "
+        "SELECT to_timestamp(%s / 1000.0) + i * interval '100 ms', c.channel_key, "
+        "       CASE WHEN c.name = 'car.rpm' THEN 3000 + i ELSE 363.15 END "
+        "FROM generate_series(0, 19) i, channels c",
+        (T0_MS,),
+    )
+
+
+async def _until(socket, wanted):
+    """The first message ``wanted`` accepts; binary frames come as float triples."""
+    async with asyncio.timeout(15):
+        while True:
+            raw = await socket.recv()
+            message = array("d", raw) if isinstance(raw, bytes) else json.loads(raw)
+            if wanted(message):
+                return message
+
+
+def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, tmp_path):
+    with psycopg.connect(timescale_dsn) as conn:
+        apply_migrations(conn)
+        _seed_samples(conn)
+    port = _free_port()
+    settings = WorkbenchSettings.from_env(
+        {
+            "OPENLAPS_VEHICLE_ID": VEHICLE,
+            "OPENLAPS_NATS_URL": nats_url,
+            "OPENLAPS_LIVE_STREAM": "TELE",
+            "OPENLAPS_WORKBENCH_HOST": "127.0.0.1",
+            "OPENLAPS_WORKBENCH_PORT": str(port),
+            "OPENLAPS_WORKBENCH_DATA": str(tmp_path),
+            "OPENLAPS_WORKBENCH_CONFIG": str(REPO / "deploy/pit-config/workbench.yaml"),
+            # The role the deployed service is given.
+            "TIMESCALE_DSN": make_conninfo(
+                timescale_dsn, user="grafana_ro", password="openlaps-grafana-test"
+            ),
+        }
+    )
+    base = f"http://127.0.0.1:{port}"
+
+    def get(path: str) -> dict:
+        with urllib.request.urlopen(base + path, timeout=10) as reply:
+            return json.load(reply)
+
+    async def scenario() -> None:
+        client = await nats.connect(nats_url)
+        js = client.jetstream()
+        await js.add_stream(name="TELE", subjects=["tele.>"], max_bytes=8 << 20)
+        await js.publish(
+            f"tele.{VEHICLE}.{REGISTRY_SOURCE_CLASS}",
+            _telemetry_registry().SerializeToString(),
+            headers={MSG_TYPE_HEADER: MSG_TYPE_REGISTRY},
+        )
+        stop = asyncio.Event()
+        service = asyncio.create_task(run_service(settings, stop))
+        try:
+            async with asyncio.timeout(20):
+                while True:
+                    try:
+                        assert (await asyncio.to_thread(get, "/health"))["status"] == "ok"
+                        break
+                    except OSError:
+                        assert not service.done(), service.exception()
+                        await asyncio.sleep(0.1)
+
+            listed = (await asyncio.to_thread(get, "/api/channels"))["channels"]
+            assert [(c["name"], c["units"]) for c in listed] == [
+                ("car.coolant_temp", "°C"),
+                ("car.rpm", "RPM"),
+            ]
+            assert listed[1]["limits"] == {"warn_above": 6500, "critical_above": 7000}
+
+            query = f"channels=car.rpm,car.coolant_temp&from={T0_MS}&to={T0_MS + 2000}&points=1000"
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["car.rpm"]["avg"] == [3000 + i for i in range(20)]
+            assert series["car.coolant_temp"]["avg"] == [pytest.approx(90.0)] * 20
+
+            with pytest.raises(InvalidStatus) as refused:
+                async with connect(f"ws://127.0.0.1:{port}/ws", origin="http://evil.example"):
+                    pass
+            assert refused.value.response.status_code == 403
+
+            async with connect(f"ws://127.0.0.1:{port}/ws", origin=base) as socket:
+
+                async def ask(**request: object) -> None:
+                    await socket.send(json.dumps(request))
+
+                await ask(op="channels", channels=["car.coolant_temp"])
+                await ask(op="replay", from_ms=T0_MS, rate=20.0)
+                frame = await _until(socket, lambda m: isinstance(m, array))
+                assert frame[:3].tolist() == [0.0, T0_MS, pytest.approx(90.0)]
+
+                await ask(op="live")
+                await _until(socket, lambda m: isinstance(m, dict) and m.get("mode") == "live")
+                await asyncio.sleep(0.5)  # the consumer starts at "new"
+                batch = pb.SampleBatch(
+                    registry_seq=1, batch_epoch_unix_ms=T0_MS + 60_000, format_version=1
+                )
+                batch.samples.add(channel_id=2, t_offset_us=0, d=353.15)
+                await js.publish(f"tele.{VEHICLE}.can0", batch.SerializeToString())
+                frame = await _until(
+                    socket, lambda m: isinstance(m, array) and m[1] == T0_MS + 60_000
+                )
+                assert frame.tolist() == [0.0, T0_MS + 60_000, pytest.approx(80.0)]
+
+                await ask(op="workbook.save", id="mine", ref=1, document=_workbook("Mine"))
+                reply = await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "reply")
+                assert reply["ok"], reply
+            names = [
+                w["name"] for w in (await asyncio.to_thread(get, "/api/workbooks"))["workbooks"]
+            ]
+            assert names == ["Car", "Default", "Mine"]
+        finally:
+            stop.set()
+            await service
+            await client.close()
+
+    asyncio.run(scenario())

@@ -627,7 +627,9 @@ async function main(): Promise<void> {
         ),
       );
     }
-    workbookSelect.value = workbook.id;
+    // Only when it differs: this runs every two seconds, and must leave an
+    // open list alone.
+    if (workbookSelect.value !== workbook.id) workbookSelect.value = workbook.id;
     saveButton.disabled = workbook.readonly || !dirty;
     saveButton.classList.toggle("on", dirty && !workbook.readonly);
     saveButton.title = workbook.readonly

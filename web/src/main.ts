@@ -16,9 +16,12 @@ import {
   type IHeaderActionsRenderer,
 } from "dockview-core";
 import "./style.css";
+import { CornersPanel, cornerPanels } from "./corners";
 import { Feed } from "./feed";
+import { GgPanel, ggPanels } from "./gg";
 import { MapPanel, mapPanels } from "./map";
 import { ReadoutsPanel, readoutPanels } from "./readouts";
+import type { Section } from "./sections";
 import { Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
 
@@ -50,7 +53,7 @@ type Preset = "live" | "lap" | "blank";
 interface PanelSpec {
   id: string;
   title: string;
-  component: "traces" | "readouts" | "map";
+  component: "traces" | "readouts" | "map" | "gg" | "corners";
   channels?: string[];
   below?: string;
   right?: string;
@@ -219,6 +222,25 @@ async function main(): Promise<void> {
     }
   };
 
+  // The named sections of each track, asked for once. A track without any,
+  // or a pit that cannot say, gives a lap view without section names.
+  const sectionLists = new Map<string, Section[]>();
+  const sectionsOf = async (track: string | null): Promise<Section[]> => {
+    if (!track) return [];
+    const held = sectionLists.get(track);
+    if (held) return held;
+    try {
+      const response = await fetch(`/api/sections?track=${encodeURIComponent(track)}`);
+      if (!response.ok) throw new Error(`sections ${response.status}`);
+      const sections = ((await response.json()) as { sections: Section[] }).sections;
+      sectionLists.set(track, sections);
+      return sections;
+    } catch (error) {
+      console.warn(error);
+      return [];
+    }
+  };
+
   // ---- docking area -------------------------------------------------------
 
   const dock: DockviewApi = createDockview(document.getElementById("dock")!, {
@@ -228,6 +250,8 @@ async function main(): Promise<void> {
       if (options.name === "camera") return new FramePanel(info.camera_url);
       if (options.name === "session") return new FramePanel(info.session_control_url);
       if (options.name === "map") return new MapPanel(store);
+      if (options.name === "gg") return new GgPanel(store);
+      if (options.name === "corners") return new CornersPanel(store);
       if (options.name === "readouts") return new ReadoutsPanel(store);
       return new TracePanel(store);
     },
@@ -266,6 +290,10 @@ async function main(): Promise<void> {
     });
   const addMap = () =>
     dock.addPanel({ id: `map-${newId()}`, component: "map", title: "Track map", position: { direction: "right" } });
+  const addGg = () =>
+    dock.addPanel({ id: `gg-${newId()}`, component: "gg", title: "g-g", position: { direction: "right" } });
+  const addCorners = () =>
+    dock.addPanel({ id: `corners-${newId()}`, component: "corners", title: "Corners", position: below() });
   const addSingleton = (id: "camera" | "session", title: string) => {
     const existing = dock.getPanel(id);
     if (existing) {
@@ -291,13 +319,28 @@ async function main(): Promise<void> {
         referencePanel: speed,
         direction: "below",
       });
-      traces("traces-engine", "Engine", pick("car.rpm"), { referencePanel: driver, direction: "below" });
+      const engine = traces("traces-engine", "Engine", pick("car.rpm"), {
+        referencePanel: driver,
+        direction: "below",
+      });
       dock.addPanel({
+        id: "corners-lap",
+        component: "corners",
+        title: "Corners",
+        position: { referencePanel: engine, direction: "below" },
+      });
+      const map = dock.addPanel({
         id: "map-lap",
         component: "map",
         title: "Track map",
         position: { direction: "right" },
         initialWidth: 440,
+      });
+      dock.addPanel({
+        id: "gg-lap",
+        component: "gg",
+        title: "g-g",
+        position: { referencePanel: map, direction: "below" },
       });
       return;
     }
@@ -374,8 +417,13 @@ async function main(): Promise<void> {
     if (store.kind !== "lap") store.showLaps(lapChoice.session, null, null, lapChoice.axis);
     feed.sendMode();
     if (!sessions.some((s) => s.id === lapChoice.session)) lapChoice.session = sessions[0]?.id ?? "";
-    const laps = lapChoice.session ? await lapsOf(lapChoice.session) : [];
+    const track = sessions.find((s) => s.id === lapChoice.session)?.track ?? null;
+    const [laps, sections] = await Promise.all([
+      lapChoice.session ? lapsOf(lapChoice.session) : Promise.resolve([]),
+      sectionsOf(track),
+    ]);
     if (turn !== applying) return;
+    store.sections = sections;
     lapList = laps;
     let lap = laps.find((l) => l.lap === lapChoice.lap) ?? null;
     if (!lap) {
@@ -909,6 +957,12 @@ async function main(): Promise<void> {
       el("button", { textContent: "+ Traces", onclick: () => addTraces([]) }),
       el("button", { textContent: "+ Readouts", onclick: () => addReadouts() }),
       el("button", { textContent: "+ Track map", onclick: () => addMap() }),
+      el("button", { textContent: "+ g-g", title: "Cornering g against braking and acceleration", onclick: () => addGg() }),
+      el("button", {
+        textContent: "+ Corners",
+        title: "Each section of the lap against the reference lap",
+        onclick: () => addCorners(),
+      }),
       el("button", { textContent: "+ Camera", onclick: () => addSingleton("camera", "Car camera") }),
       el("button", { textContent: "+ Session control", onclick: () => addSingleton("session", "Session control") }),
       el("button", {
@@ -935,6 +989,8 @@ async function main(): Promise<void> {
     store.ensureHistory();
     for (const panel of tracePanels) panel.draw();
     for (const panel of mapPanels) panel.draw();
+    for (const panel of ggPanels) panel.draw();
+    for (const panel of cornerPanels) panel.draw();
     for (const panel of readoutPanels) panel.draw();
     drawMs += (performance.now() - started - drawMs) * 0.05;
     frames++;

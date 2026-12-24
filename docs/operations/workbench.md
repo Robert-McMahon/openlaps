@@ -23,7 +23,14 @@ view is one of:
 | Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |
 | Readouts | Up to 24 channels as large values, coloured by their limits |
 | Track map | The line driven |
+| g-g | Cornering g across, acceleration up and braking down, a point per tenth of a second |
+| Corners | Each section of the lap: time lost to the reference lap, and entry, minimum and exit speed. Click a row to show that section |
 | Car camera, session control | The other pit pages, embedded |
+
+In a lap view the traces name the track's sections under the axis and shade
+the corners. Sections come from the track's JSON sidecar, loaded with
+`tools/track_sections.py`; a track without any has no names and an empty
+corner table.
 
 Scroll to zoom, drag to pan, double-click to go back to the newest data or the
 whole lap. A readout shows a dash when its channel has sent nothing for 30 s.
@@ -63,7 +70,7 @@ Then the dashboard is removed in its own change.
 | --- | --- | --- |
 | Car: traces | *Car* workbook: driver inputs, engine, temperatures and pressures, fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
 | Car: live | *Car* workbook: car live | Engine readouts ready to try. Missing: lap number, last and best lap, fuel remaining, firing alerts |
-| Driver | *Default* workbook: lap review | Traces, time lost and track map ready to try. Missing: section names on the axis, g-g, the corner table |
+| Driver | *Default* workbook: lap review | Ready to try: traces with section names, time lost, track map, g-g and the corner table |
 | Reliability | Temperatures and PDM currents are in the *Car* workbook | Missing: oil pressure per 1000 rpm, knock counts, protection events |
 | Pit wall, Strategy, Session report, System status | None | Stay in Grafana: they are tables, clocks and status, not traces |
 

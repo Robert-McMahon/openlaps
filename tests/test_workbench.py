@@ -361,6 +361,11 @@ def _seed_samples(conn: psycopg.Connection) -> None:
         "FROM generate_series(0, 19) i, channels c",
         (T0_MS,),
     )
+    conn.execute(
+        "INSERT INTO track_sections (track_name, seq, name, kind, start_m, end_m, lap_length_m) "
+        "VALUES ('Test-Track', 1, 'T1', 'corner', 100, 250, 1000), "
+        "       ('Test-Track', 2, 'Str 1-0', 'straight', 250, 100, 1000)"
+    )
 
 
 async def _until(socket, wanted):
@@ -431,6 +436,18 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
             assert series["car.rpm"]["avg"] == [3000 + i for i in range(20)]
             assert series["car.coolant_temp"]["avg"] == [pytest.approx(90.0)] * 20
+
+            sections = (await asyncio.to_thread(get, "/api/sections?track=Test-Track"))["sections"]
+            assert [(s["name"], s["kind"]) for s in sections] == [
+                ("T1", "corner"),
+                ("Str 1-0", "straight"),
+            ]
+            # Fractions of the lap; the second section spans the start line.
+            assert [(s["start"], s["end"]) for s in sections] == [
+                (pytest.approx(0.1), pytest.approx(0.25)),
+                (pytest.approx(0.25), pytest.approx(0.1)),
+            ]
+            assert (await asyncio.to_thread(get, "/api/sections?track=Nowhere"))["sections"] == []
 
             with pytest.raises(InvalidStatus) as refused:
                 async with connect(f"ws://127.0.0.1:{port}/ws", origin="http://evil.example"):

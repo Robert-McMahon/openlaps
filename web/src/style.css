@@ -569,3 +569,76 @@ select {
 .readout .chip-remove:focus-visible {
   opacity: 1;
 }
+
+/* ---- corner table panel ---- */
+
+.corners {
+  height: 100%;
+  overflow: auto;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px/1.4 system-ui, sans-serif;
+}
+
+.corners-note {
+  padding: 24px 12px;
+  color: #9c9c9c;
+  text-align: center;
+}
+
+.corners table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.corners th,
+.corners td {
+  padding: 3px 8px;
+  text-align: right;
+  white-space: nowrap;
+  border-bottom: 1px solid #262626;
+}
+
+.corners th {
+  position: sticky;
+  top: 0;
+  background: #222;
+  color: #9c9c9c;
+  font-weight: 500;
+}
+
+.corners .name {
+  text-align: left;
+}
+
+.corners td.ref,
+.corners th.ref {
+  color: #8f8f8f;
+  padding-left: 0;
+}
+
+.corners tbody tr {
+  cursor: pointer;
+}
+
+.corners tbody tr.straight td.name {
+  color: #9c9c9c;
+}
+
+.corners tbody tr:hover {
+  background: #262626;
+}
+
+.corners td.lost {
+  color: #eb6263;
+}
+
+.corners td.gained {
+  color: #0aac23;
+}
+
+.corners tfoot td {
+  border-bottom: none;
+  font-weight: 600;
+}

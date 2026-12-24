@@ -22,13 +22,15 @@ view is one of:
 | --- | --- |
 | Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |
 | Readouts | Up to 24 channels as large values, coloured by their limits |
-| Track map | The line driven |
+| Track map | The line driven. In a lap view each corner is named beside it |
 | g-g | Cornering g across, acceleration up and braking down, a point per tenth of a second |
 | Corners | Each section of the lap: time lost to the reference lap, and entry, minimum and exit speed. Click a row to show that section |
 | Car camera, session control | The other pit pages, embedded |
 
-In a lap view the traces name the track's sections under the axis and shade
-the corners. Sections come from the track's JSON sidecar, loaded with
+In a lap view colour says which lap: the lap is blue and the reference lap
+orange in every panel, and channels that share a lane take lighter and darker
+shades. The traces name the track's sections under the axis and shade the
+corners. Sections come from the track's JSON sidecar, loaded with
 `tools/track_sections.py`; a track without any has no names and an empty
 corner table.
 
@@ -36,9 +38,14 @@ Scroll to zoom, drag to pan, double-click to go back to the newest data or the
 whole lap. A readout shows a dash when its channel has sent nothing for 30 s.
 
 A **workbook** is a set of worksheets, saved on the pit so that every screen
-can open it. Two ship with openlaps and cannot be changed: *Default* (live and
-lap review) and *Car* (readouts, driver inputs, engine, temperatures, fuel and
-electrical). Use **Save as** to make your own from either.
+can open it. One ships with openlaps and cannot be changed: *Default*. Use
+**Save as** to make your own from it.
+
+| Worksheet of *Default* | Shows |
+| --- | --- |
+| Live | Readouts, engine speed and pressures, the car camera and session control |
+| Lap review | One lap against a reference lap: traces, corner table, track map and g-g |
+| Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Live traces |
 
 ## Units and limits
 
@@ -66,12 +73,12 @@ Saved workbooks are in the `workbench-data` volume.
 Grafana keeps every dashboard until its replacement has been used at an event.
 Then the dashboard is removed in its own change.
 
-| Dashboard | In the workbench | State |
+| Dashboard | Worksheet of *Default* | State |
 | --- | --- | --- |
-| Car: traces | *Car* workbook: driver inputs, engine, temperatures and pressures, fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
-| Car: live | *Car* workbook: car live | Engine readouts ready to try. Missing: lap number, last and best lap, fuel remaining, firing alerts |
-| Driver | *Default* workbook: lap review | Ready to try: traces with section names, time lost, track map, g-g and the corner table |
-| Reliability | Temperatures and PDM currents are in the *Car* workbook | Missing: oil pressure per 1000 rpm, knock counts, protection events |
+| Car: traces | Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
+| Car: live | Live | Engine readouts ready to try. Missing: lap number, last and best lap, fuel remaining, firing alerts |
+| Driver | Lap review | Ready to try: traces with section names, time lost, track map, g-g and the corner table |
+| Reliability | Temperatures and PDM currents are in Temperatures and pressures and Fuel and electrical | Missing: oil pressure per 1000 rpm, knock counts, protection events |
 | Pit wall, Strategy, Session report, System status | None | Stay in Grafana: they are tables, clocks and status, not traces |
 
 Alert rules stay in Grafana (ADR 0011).

@@ -1,7 +1,7 @@
 // A trace panel: channels against the worksheet's axis (time, or distance or
 // time into a lap), one lane per unit so every lane has a single y axis. All
-// trace panels share the store's view and cursor. In a lap view the
-// reference lap is drawn behind the lap in a dimmed version of the same hue.
+// trace panels share the store's view and cursor. In a lap view the lap is
+// drawn in one colour and the reference lap behind it in another.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { openPicker } from "./picker";
@@ -18,13 +18,20 @@ const AXIS_HEIGHT = 20;
 const SECTION_ROW = 15;
 const CORNER_SHADE = "rgba(255, 255, 255, 0.045)";
 const LANE_GAP = 8;
-const REFERENCE_ALPHA = 0.42;
+// In a lap view colour says which lap, not which channel: the lap is blue
+// and the reference lap orange in every panel. Channels that share a lane
+// take the next shade of each.
+export const LAP_SHADES = ["#338ced", "#8cc0f6", "#1d5fa9"];
+export const REFERENCE_SHADES = ["#e76624", "#f3a57c", "#a9440f"];
+export const LAP = LAP_SHADES[0];
+export const REFERENCE = REFERENCE_SHADES[0];
 
 interface Entry {
   name: string;
   slot: number;
   series: Series;
   chip: HTMLElement;
+  swatch: HTMLElement;
   value: HTMLElement;
 }
 
@@ -111,7 +118,7 @@ export class TracePanel implements IContentRenderer {
     remove.onclick = () => this.removeChannel(name);
     chip.append(swatch, label, value, remove);
     this.legend.insertBefore(chip, this.legend.lastElementChild);
-    this.entries.push({ name, slot, series: this.store.acquire(name), chip, value });
+    this.entries.push({ name, slot, series: this.store.acquire(name), chip, swatch, value });
     if (persist) this.persist();
   }
 
@@ -303,19 +310,23 @@ export class TracePanel implements IContentRenderer {
       const xDevice = (t: number) => Math.round(xOf(t) * dpr);
       const yDevice = (v: number) => Math.round(yOf(v) * dpr - thickness / 2);
       if (lapView) {
-        ctx.globalAlpha = REFERENCE_ALPHA;
-        for (const entry of entries) {
+        // The reference lap first, so the lap is drawn over it.
+        for (const [index, entry] of entries.entries()) {
           const reference = store.lapSeries(entry.name, 1);
           if (!reference) continue;
-          ctx.fillStyle = SLOTS[entry.slot];
+          ctx.fillStyle = REFERENCE_SHADES[index % REFERENCE_SHADES.length];
           fillSeries(ctx, reference, start, end, clock, xDevice, yDevice, thickness);
         }
-        ctx.globalAlpha = 1;
       }
-      for (const entry of entries) {
+      for (const [index, entry] of entries.entries()) {
+        const colour = lapView ? LAP_SHADES[index % LAP_SHADES.length] : SLOTS[entry.slot];
+        if (entry.swatch.dataset.colour !== colour) {
+          entry.swatch.dataset.colour = colour;
+          entry.swatch.style.background = colour;
+        }
         const series = main(entry);
         if (!series) continue;
-        ctx.fillStyle = SLOTS[entry.slot];
+        ctx.fillStyle = colour;
         fillSeries(ctx, series, start, end, clock, xDevice, yDevice, thickness);
       }
       ctx.restore();

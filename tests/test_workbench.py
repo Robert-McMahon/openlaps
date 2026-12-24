@@ -163,7 +163,6 @@ def test_shipped_workbooks_are_listed_first_and_read_only(tmp_path):
     store.save("zebra", _workbook("Zebra"))
     listed = store.list()
     assert listed == [
-        {"id": "car", "name": "Car", "readonly": True},
         {"id": "default", "name": "Default", "readonly": True},
         {"id": "zebra", "name": "Zebra", "readonly": False},
     ]
@@ -240,19 +239,29 @@ def test_every_limit_and_exception_names_a_catalog_channel():
     assert set(display.limits) | set(display.channels) <= set(catalog)
 
 
-def test_the_shipped_car_workbook_names_catalog_channels():
+def test_the_shipped_workbook_names_catalog_channels():
     catalog = set(load_profile(REPO / "profiles/example-club-racer").catalog.channels)
-    document = json.loads((SHIPPED_DIR / "car.json").read_text())
+    document = json.loads((SHIPPED_DIR / "default.json").read_text())
+    assert [sheet["name"] for sheet in document["sheets"]] == [
+        "Live",
+        "Lap review",
+        "Driver inputs",
+        "Engine",
+        "Temperatures and pressures",
+        "Fuel and electrical",
+    ]
     for sheet in document["sheets"]:
         placed: set[str] = set()
-        for panel in sheet["panels"]:
+        # A worksheet without a panel list is built from its preset by the page.
+        for panel in sheet.get("panels", []):
             against = panel.get("below") or panel.get("right")
             assert against is None or against in placed, f"{panel['id']} is placed before {against}"
             placed.add(panel["id"])
             # timing.* comes from the vehicle's lap timing, not the catalog.
-            named = {c for c in panel["channels"] if not c.startswith("timing.")}
+            channels = panel.get("channels", [])
+            named = {c for c in channels if not c.startswith("timing.")}
             assert named <= catalog, f"{sheet['id']}/{panel['id']}: {named - catalog}"
-            assert len(panel["channels"]) <= (24 if panel["component"] == "readouts" else 8)
+            assert len(channels) <= (24 if panel["component"] == "readouts" else 8)
 
 
 @pytest.mark.parametrize(
@@ -483,7 +492,7 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             names = [
                 w["name"] for w in (await asyncio.to_thread(get, "/api/workbooks"))["workbooks"]
             ]
-            assert names == ["Car", "Default", "Mine"]
+            assert names == ["Default", "Mine"]
         finally:
             stop.set()
             await service

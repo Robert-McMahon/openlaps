@@ -612,9 +612,10 @@ select {
   text-align: left;
 }
 
+/* The reference lap's figures, in the reference lap's colour. */
 .corners td.ref,
 .corners th.ref {
-  color: #8f8f8f;
+  color: #f3a57c;
   padding-left: 0;
 }
 

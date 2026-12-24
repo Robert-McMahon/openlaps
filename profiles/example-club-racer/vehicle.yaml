@@ -27,6 +27,8 @@ buses:
         file: dbcs/haltech-wideband.dbc
       - device: imu
         file: dbcs/fdi-imu.dbc
+      - device: steering
+        file: dbcs/briter-steering.dbc
 
 serial:
   - name: serial0

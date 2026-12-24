@@ -109,8 +109,9 @@ run a session on this stack, and the worst credible outcomes are listed in
 
 ## 2. If it goes badly
 
-**There is no rollback procedure.** This is the only installation, and
-there is no other stack to switch to (ADR 0001, amendment 2026-08-22).
+**There is no tested rollback, and no rollback procedure.** This is the only
+installation, and there is no other stack to switch to (ADR 0001, amendment
+2026-08-22).
 
 The session is protected by local recording: **the car records locally and
 durably whatever the pit is doing.** The vehicle's JetStream file store

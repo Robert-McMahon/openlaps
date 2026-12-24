@@ -47,7 +47,7 @@ def test_example_profile_loads_end_to_end():
 
     assert profile.vehicle.vehicle.id == "example-club-racer"
     assert len(profile.vehicle.buses) == 1
-    assert len(profile.vehicle.buses[0].dbcs) == 4
+    assert len(profile.vehicle.buses[0].dbcs) == 5
     assert profile.vehicle.host.interval_ns == 5_000_000_000
     assert len(profile.catalog.channels) >= 100
     assert profile.catalog.channels["position.fix_quality"].type == "string"

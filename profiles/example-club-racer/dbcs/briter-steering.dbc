@@ -1,0 +1,49 @@
+VERSION "Briter BRT38-C0M1024D16 steering angle encoder"
+
+NS_ :
+    NS_DESC_
+    CM_
+    BA_DEF_
+    BA_
+    VAL_
+    CAT_DEF_
+    CAT_
+    FILTER
+    BA_DEF_DEF_
+    EV_DATA_
+    ENVVAR_DATA_
+    SGTYPE_
+    SGTYPE_VAL_
+    BA_DEF_SGTYPE_
+    BA_SGTYPE_
+    SIG_TYPE_REF_
+    VAL_TABLE_
+    SIG_GROUP_
+    SIG_VALTYPE_
+    SIGTYPE_VALTYPE_
+    BO_TX_BU_
+    BA_DEF_REL_
+    BA_REL_
+    BA_DEF_DEF_REL_
+    BU_SG_REL_
+    BU_EV_REL_
+    BU_BO_REL_
+
+BS_:
+
+BU_: STEERING_ENCODER
+
+BO_ 784 STEERING_ENCODER: 7 STEERING_ENCODER
+ SG_ STEERING_FRAME_LENGTH : 0|8@1+ (1,0) [0|8] "" Vector__XXX
+ SG_ STEERING_ENCODER_ADDRESS : 8|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ STEERING_FUNCTION M : 16|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ STEERING_ANGLE m1 : 24|32@1+ (0.3515625,-2880) [-2880|2879.6484375] "deg" Vector__XXX
+
+CM_ BU_ STEERING_ENCODER "Briter BRT38-C0M1024D16-RT1 multi-turn absolute encoder (CAN protocol V2.01): 1024 counts/turn, 16 turns, raw value 0..16383. Configured on the bench 2026-12-22: 1 Mbps, CAN ID 0x310 (address byte 0x10), auto-send position mode (0xAA), 20 ms period (50 Hz).";
+CM_ BO_ 784 "Encoder application frame: [length][address][function][data, little-endian]. In auto-send position mode every frame is function 0x01 with DLC 7. Replies to configuration commands share this ID with other function codes and DLC 4, which the multiplexer keeps out of the angle signal.";
+CM_ SG_ 784 STEERING_FRAME_LENGTH "Protocol length byte: counts itself, address, function and data. 7 for a position frame.";
+CM_ SG_ 784 STEERING_ENCODER_ADDRESS "Protocol address byte = low byte of the CAN ID (0x10).";
+CM_ SG_ 784 STEERING_FUNCTION "Protocol function code. 0x01 = position value.";
+CM_ SG_ 784 STEERING_ANGLE "Encoder shaft angle. raw * 360/1024 - 2880, so the mid-range count 8192 reads 0 deg and the span is +/-8 turns. Zero is only meaningful after the encoder midpoint has been set (command 0x0C) with the wheels straight ahead. Sign follows the encoder direction setting (command 0x07; factory default counts up clockwise).";
+
+VAL_ 784 STEERING_FUNCTION 1 "POSITION" 2 "SET_ID_REPLY" 3 "SET_BAUD_REPLY" 4 "SET_MODE_REPLY" 5 "SET_PERIOD_REPLY" 6 "SET_ZERO_REPLY" 7 "SET_DIRECTION_REPLY" 10 "ANGULAR_VELOCITY" 12 "SET_MIDPOINT_REPLY" 13 "SET_POSITION_REPLY" 34 "SET_EXTENDED_ID_REPLY" ;

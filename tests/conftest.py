@@ -28,6 +28,8 @@ _M_PER_DEG_LAT = 111_320.0
 _NATS_IMAGE = "nats:2.12-alpine"
 _TIMESCALE_IMAGE = "timescale/timescaledb:latest-pg17"
 _MOSQUITTO_IMAGE = "eclipse-mosquitto:2"
+# An MQTT 3.1.1 CONNECT: clean session, 60 s keepalive, empty client id.
+_MQTT_CONNECT = b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00"
 _LAP_POINT_ORDER = ("StartFinish", "Sector1", "Sector2")
 
 # Size of the `tight_store_nats_url` file store. A stream asking for more than
@@ -328,11 +330,18 @@ def _mosquitto(extra_config: str):
         ready = False
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=1.0):
-                    ready = True
-                    break
+                # An open port is not enough: docker's proxy accepts before the
+                # broker listens, and a client that connects then waits out its
+                # whole timeout. A CONNACK can only come from the broker.
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+                    sock.settimeout(1.0)
+                    sock.sendall(_MQTT_CONNECT)
+                    if sock.recv(4).startswith(b"\x20"):
+                        ready = True
+                        break
             except OSError:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
         if not ready:
             pytest.skip("mosquitto container did not become ready")
         yield f"mqtt://127.0.0.1:{port}"

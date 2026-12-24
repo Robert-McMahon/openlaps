@@ -23,7 +23,7 @@ import pytest
 import yaml
 from psycopg.conninfo import make_conninfo
 
-from pit.db.migrate import apply_migrations
+from pit.db.migrate import apply_migrations, configure_deployment
 from pit.strategy.database import StrategyDatabase
 from pit.strategy.health import HealthState, serve_health
 from pit.strategy.service import StrategyService, StrategySettings
@@ -185,9 +185,11 @@ def _ticking(start: datetime):
 
 
 @pytest.fixture
-def seeded(timescale_dsn):
+def seeded(timescale_dsn, monkeypatch):
+    monkeypatch.setenv("OPENLAPS_VEHICLE_ID", VEHICLE)
     with psycopg.connect(timescale_dsn) as conn:
         apply_migrations(conn)
+        configure_deployment(conn)
         _seed(conn, max_continuous_min=13)
     return timescale_dsn
 

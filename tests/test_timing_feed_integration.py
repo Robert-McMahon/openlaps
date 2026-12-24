@@ -21,7 +21,7 @@ import yaml
 from natsoft_docs import FIXTURE, OUR_CAR, T0, our_main_line_passings
 from psycopg.conninfo import make_conninfo
 
-from pit.db.migrate import apply_migrations
+from pit.db.migrate import apply_migrations, configure_deployment
 from pit.timing_feed.database import FieldDatabase
 from pit.timing_feed.service import TimingFeedService, TimingFeedSettings
 from pit.timing_feed.shapes import snapshot_from_json
@@ -48,9 +48,11 @@ def _rule_value(dsn: str, uid: str) -> float:
 
 
 @pytest.fixture
-def migrated(timescale_dsn):
+def migrated(timescale_dsn, monkeypatch):
+    monkeypatch.setenv("OPENLAPS_VEHICLE_ID", VEHICLE)
     with psycopg.connect(timescale_dsn) as conn:
         apply_migrations(conn)
+        configure_deployment(conn)
         conn.commit()
     return timescale_dsn
 

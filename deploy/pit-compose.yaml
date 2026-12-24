@@ -573,6 +573,8 @@ services:
       OPENLAPS_WORKBENCH_PORT: "8091"
       OPENLAPS_WORKBENCH_CONFIG: /config/workbench.yaml
       OPENLAPS_WORKBENCH_DATA: /data
+      # What is firing, for the strip in the page header.
+      OPENLAPS_WORKBENCH_NOTIFIER_URL: http://notifier:8086
       TIMESCALE_HOST: ${TIMESCALE_HOST:-timescaledb}
       TIMESCALE_PORT: "5432"
       TIMESCALE_DB: ${TIMESCALE_DB:-openlaps}

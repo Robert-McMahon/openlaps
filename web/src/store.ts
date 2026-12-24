@@ -32,6 +32,7 @@ export interface Info {
   replay_rates: number[];
   camera_url: string;
   session_control_url: string;
+  alerts_url: string;
 }
 
 export interface LapInfo {

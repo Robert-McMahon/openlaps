@@ -458,6 +458,8 @@ def test_generated_watch_rules_select_exact_severity_and_match_finding_rows(time
     }
     with psycopg.connect(timescale_dsn, autocommit=True) as conn:
         apply_migrations(conn)
+        # Stored on Grafana's role in a deployment; this connection is not that role.
+        conn.execute("SELECT set_config('openlaps.vehicle_id', 'example-club-racer', false)")
         for query in queries.values():
             assert conn.execute(query).fetchone()[1] == 0
         for severity in ["critical", "warning"]:
@@ -538,12 +540,15 @@ def test_slow_consumer_drops_are_counted_and_logged_at_most_once_a_minute(monkey
         asyncio.run(service._nats_error(RuntimeError("handler bug")))
     assert service.health.slow_consumer_drops == 501
     assert service.health.snapshot()["slow_consumer_drops"] == 501
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # Other loggers are not this test's: a client an earlier test left behind can
+    # still be reporting that its server has gone.
+    ours = [r for r in caplog.records if r.name == "pit.watch.service"]
+    warnings = [r.getMessage() for r in ours if r.levelno == logging.WARNING]
     assert warnings == [
         "watch is behind its NATS subscription: 1 messages dropped so far",
         "watch is behind its NATS subscription: 501 messages dropped so far",
     ]
-    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    errors = [r.getMessage() for r in ours if r.levelno == logging.ERROR]
     assert errors == ["watch NATS error: RuntimeError('handler bug')"]
 
 

@@ -41,7 +41,8 @@ unless the channel is one that is only sent when it changes (see below).
 Three channels come from the pit's strategy service and not from the car:
 `strategy.fuel_remaining_l`, `strategy.burn_l_per_lap` and
 `strategy.laps_to_dry`. Each has one value per strategy evaluation (a lap, a
-pit stop), which stands until the next. They are empty outside a session.
+pit stop), which stands until the next. When the session ends, or strategy has
+no figure to give, the readout shows a dash and the trace stops.
 
 The page header shows what is firing: the number of alerts and the first two
 names, amber for warnings and red when any is critical. Hover for the full

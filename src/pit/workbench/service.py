@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import time
@@ -762,6 +763,7 @@ class _Session:
     async def _pit_rows(
         self, names: list[str], from_ms: float, to_ms: float
     ) -> list[tuple[str, float, float]]:
+        """Strategy values in a stretch of time; NaN where one stopped standing."""
         workbench = self.workbench
         assert workbench.pool is not None
         async with workbench.pool.connection(timeout=5.0) as conn:
@@ -769,7 +771,10 @@ class _Session:
                 history.PIT_SQL,
                 history.pit_parameters(workbench.settings.vehicle, names, from_ms, to_ms),
             )
-            return [(channel, t_ms, value) for channel, t_ms, value, *_ in await cursor.fetchall()]
+            return [
+                (channel, t_ms, math.nan if value is None else value)
+                for channel, t_ms, value, *_ in await cursor.fetchall()
+            ]
 
     async def _run_replay(self, from_ms: float, rate: float) -> None:
         """Play stored samples from ``from_ms`` on, at ``rate`` times real time.

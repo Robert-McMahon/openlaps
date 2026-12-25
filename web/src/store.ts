@@ -13,6 +13,7 @@
 import { ratio, type Points, type Ratio } from "./calc";
 import type { Limits } from "./limits";
 import { pieces, type LapLine, type Section } from "./sections";
+import { toValues } from "./values";
 
 export interface ChannelInfo {
   name: string;
@@ -182,14 +183,21 @@ interface Columns {
   max: Float64Array<ArrayBuffer>;
 }
 
-function toColumns(body: { t: number[]; avg: number[]; min?: number[]; max?: number[] }, n = body.t.length): Columns {
-  const avg = Float64Array.from(body.avg.slice(0, n));
+interface Body {
+  t: number[];
+  avg: (number | null)[];
+  min?: (number | null)[];
+  max?: (number | null)[];
+}
+
+function toColumns(body: Body, n = body.t.length): Columns {
+  const avg = toValues(body.avg.slice(0, n));
   return {
     t: Float64Array.from(body.t.slice(0, n)),
     avg,
     // Raw samples come without a spread: the minimum and maximum are the value.
-    min: body.min ? Float64Array.from(body.min.slice(0, n)) : avg,
-    max: body.max ? Float64Array.from(body.max.slice(0, n)) : avg,
+    min: body.min ? toValues(body.min.slice(0, n)) : avg,
+    max: body.max ? toValues(body.max.slice(0, n)) : avg,
   };
 }
 

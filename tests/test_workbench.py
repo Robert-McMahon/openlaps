@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import socket as sockets
 import threading
 import urllib.request
@@ -86,6 +87,24 @@ def test_history_shape_sends_raw_samples_without_a_spread():
     chosen = history.HistoryPlan(history.SOURCE_RAW, 0.0)
     body = history.shape(chosen, ["car.rpm"], [("car.rpm", 1000.0, 3000.0, 3000.0, 3000.0)])
     assert body["series"]["car.rpm"] == {"t": [1000.0], "avg": [3000.0]}
+
+
+def test_history_shape_keeps_the_moment_a_strategy_value_ends():
+    fuel = "strategy.fuel_remaining_l"
+    rows = [
+        (fuel, 1000.0, 83.0, 83.0, 83.0),
+        (fuel, 2000.0, None, None, None),
+        ("car.rpm", 2000.0, None, None, None),
+    ]
+    chosen = history.HistoryPlan(history.SOURCE_SECOND, 1000)
+    series = history.shape(chosen, [fuel, "car.rpm"], rows)["series"]
+    assert series[fuel] == {
+        "t": [1000.0, 2000.0],
+        "avg": [83.0, None],
+        "min": [83.0, None],
+        "max": [83.0, None],
+    }
+    assert series["car.rpm"]["t"] == []
 
 
 def test_lap_detail_is_every_sample_for_an_ordinary_lap():
@@ -420,7 +439,7 @@ def _seed_samples(conn: psycopg.Connection) -> None:
         (T0_MS,),
     )
     # What the strategy service stores: one evaluation before the samples
-    # above, one among them, and one from a session that has ended.
+    # above, one among them, and the empty one written when a session ends.
     conn.execute(
         "INSERT INTO strategy_state "
         "(time, vehicle_id, trigger, rebase_confidence, burn_laps, fuel_remaining_l, "
@@ -549,11 +568,19 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             )
             series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
             assert series["strategy.fuel_remaining_l"] == {
-                "t": [T0_MS - 90_000, T0_MS + 1000],
-                "avg": [40.0, 37.5],
+                "t": [T0_MS - 90_000, T0_MS + 1000, T0_MS + 1500],
+                "avg": [40.0, 37.5, None],
             }
-            assert series["strategy.laps_to_dry"] == {"t": [], "avg": []}
+            assert series["strategy.laps_to_dry"]["avg"] == [None, None, None]
             assert len(series["car.rpm"]["t"]) == 20
+
+            # After the session has ended, its last figure is not carried in.
+            query = (
+                f"channels=strategy.fuel_remaining_l&from={T0_MS + 60_000}"
+                f"&to={T0_MS + 62_000}&points=1000"
+            )
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["strategy.fuel_remaining_l"] == {"t": [T0_MS + 1500], "avg": [None]}
 
             alerts = await asyncio.to_thread(get, "/api/alerts")
             assert alerts == {
@@ -615,18 +642,32 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 await ask(op="channels", channels=["car.rpm", "strategy.fuel_remaining_l"])
                 await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
 
-                def evaluate() -> None:
+                def evaluate(trigger: str, fuel: float | None) -> None:
                     with psycopg.connect(timescale_dsn) as conn:
                         conn.execute(
                             "INSERT INTO strategy_state (time, vehicle_id, trigger, "
                             "rebase_confidence, burn_laps, fuel_remaining_l) "
-                            "VALUES (now(), %s, 'lap', 'moving', 3, 31.5)",
-                            (VEHICLE,),
+                            "VALUES (now(), %s, %s, 'moving', 3, %s)",
+                            (VEHICLE, trigger, fuel),
                         )
 
-                await asyncio.to_thread(evaluate)
+                await asyncio.to_thread(evaluate, "lap", 31.5)
                 frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
                 assert frame[2] == 31.5
+                # So does the end of the session, as no value.
+                await asyncio.to_thread(evaluate, "idle", None)
+                frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
+                assert math.isnan(frame[2])
+
+                # A replay plays the same evaluations, the end included.
+                await ask(op="channels", channels=["strategy.fuel_remaining_l"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+                await ask(op="replay", from_ms=T0_MS, rate=20.0)
+                played: list[float] = []
+                while not played or not math.isnan(played[-1]):
+                    frame = await _until(socket, lambda m: isinstance(m, array))
+                    played.extend(frame)
+                assert played[:5] == [0.0, T0_MS + 1000, 37.5, 0.0, T0_MS + 1500]
 
                 await ask(op="workbook.save", id="mine", ref=1, document=_workbook("Mine"))
                 reply = await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "reply")

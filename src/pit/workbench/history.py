@@ -157,8 +157,9 @@ def carry_in_parameters(vehicle: str, channels: list[str], from_ms: float) -> di
 
 
 # Channels the pit works out, not the car: the strategy service's fuel
-# figures, one row per evaluation (a lap, a pit stop). Name, then the
-# column of v_strategy_history and its units.
+# figures, one row per evaluation (a lap, a pit stop, the end of a session).
+# Name, then the column of v_strategy_history and its units. A NULL is part
+# of the answer: it says the value before it no longer stands.
 PIT_CHANNELS: dict[str, tuple[str, str]] = {
     "strategy.fuel_remaining_l": ("fuel_remaining_l", "L"),
     "strategy.burn_l_per_lap": ("burn_l_per_lap", "L/lap"),
@@ -170,7 +171,6 @@ FROM v_strategy_history s
 CROSS JOIN LATERAL (VALUES {_PIT_VALUES}) AS c(channel, value)
 WHERE s.vehicle_id = %(vehicle)s
   AND c.channel = ANY(%(channels)s)
-  AND c.value IS NOT NULL
 """
 _PIT_COLUMNS = """c.channel,
        (extract(epoch FROM s.time) * 1000)::float8 AS t,
@@ -234,21 +234,23 @@ def shape(
     """Rows in time order within each channel, as the per-channel arrays the page reads.
 
     Values are put into display units by ``conversions``, by channel name.
+    A `PIT_CHANNELS` value of None is kept: the page shows nothing from then
+    until the next value.
 
     Raw samples carry no ``min`` and ``max``: both equal ``avg``, and the
     page reads them so.
     """
     spread = chosen.source != SOURCE_RAW
     names = ("t", "avg", "min", "max") if spread else ("t", "avg")
-    series: dict[str, dict[str, list[float]]] = {
+    series: dict[str, dict[str, list[float | None]]] = {
         name: {column: [] for column in names} for name in channels
     }
     for channel, t, avg, low, high in rows:
         columns = series.get(channel)
-        if columns is None or avg is None:
+        if columns is None or (avg is None and channel not in PIT_CHANNELS):
             continue
         conversion = conversions.get(channel) if conversions else None
-        if conversion is not None:
+        if conversion is not None and avg is not None:
             avg, low, high = (conversion.apply(value) for value in (avg, low, high))
         columns["t"].append(t)
         columns["avg"].append(avg)

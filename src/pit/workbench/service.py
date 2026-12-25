@@ -811,6 +811,18 @@ class _Session:
                         _REPLAY_NEXT_SQL, (vehicle, names, _utc(position + slice_ms))
                     )
                     following = (await cursor.fetchone())[0]
+                    if worked_out:
+                        # A session can end long after the car's last sample.
+                        cursor = await conn.execute(
+                            history.PIT_NEXT_SQL,
+                            history.pit_parameters(
+                                vehicle, worked_out, position + slice_ms, position + slice_ms
+                            ),
+                        )
+                        evaluated = (await cursor.fetchone())[0]
+                        following = min(
+                            (t for t in (following, evaluated) if t is not None), default=None
+                        )
             if pit_rows:
                 rows = sorted([*rows, *pit_rows], key=lambda row: row[1])
             if not rows:

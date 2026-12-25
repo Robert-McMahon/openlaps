@@ -659,15 +659,19 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
                 assert math.isnan(frame[2])
 
-                # A replay plays the same evaluations, the end included.
+                # A replay plays the same evaluations, the end included, and
+                # goes on to later ones with no samples from the car between.
                 await ask(op="channels", channels=["strategy.fuel_remaining_l"])
                 await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
                 await ask(op="replay", from_ms=T0_MS, rate=20.0)
                 played: list[float] = []
-                while not played or not math.isnan(played[-1]):
+                while len(played) < 12:
                     frame = await _until(socket, lambda m: isinstance(m, array))
                     played.extend(frame)
-                assert played[:5] == [0.0, T0_MS + 1000, 37.5, 0.0, T0_MS + 1500]
+                assert played[1:5:3] == [T0_MS + 1000, T0_MS + 1500]
+                assert played[2:12:3] == pytest.approx(
+                    [37.5, math.nan, 31.5, math.nan], nan_ok=True
+                )
 
                 await ask(op="workbook.save", id="mine", ref=1, document=_workbook("Mine"))
                 reply = await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "reply")

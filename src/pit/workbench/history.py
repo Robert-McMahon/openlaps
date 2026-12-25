@@ -190,6 +190,12 @@ SELECT DISTINCT ON (c.channel) {_PIT_COLUMNS}
   AND s.time >= %(earliest)s AND s.time < %(start)s
 ORDER BY c.channel, s.time DESC
 """
+# Where a replay goes on after a stretch with nothing in it.
+PIT_NEXT_SQL = f"""
+SELECT (extract(epoch FROM min(s.time)) * 1000)::float8
+{_PIT_FROM}
+  AND s.time >= %(start)s
+"""
 
 
 def pit_parameters(

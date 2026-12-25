@@ -38,6 +38,19 @@ Scroll to zoom, drag to pan, double-click to go back to the newest data or the
 whole lap. A readout shows a dash when its channel has sent nothing for 30 s,
 unless the channel is one that is only sent when it changes (see below).
 
+Three channels come from the pit's strategy service and not from the car:
+`strategy.fuel_remaining_l`, `strategy.burn_l_per_lap` and
+`strategy.laps_to_dry`. Each has one value per strategy evaluation (a lap, a
+pit stop), which stands until the next. When the session ends, or strategy has
+no figure to give, the readout shows a dash and the trace stops.
+
+The page header shows what is firing: the number of alerts and the first two
+names, amber for warnings and red when any is critical. Hover for the full
+list. It reads the notifier every 5 s and says so when the notifier does not
+answer or the alert rules have stopped reporting in. Click it to open the
+alerts page, where alerts are acknowledged; the workbench does not acknowledge
+them. The strip is hidden when `OPENLAPS_WORKBENCH_NOTIFIER_URL` is not set.
+
 A **workbook** is a set of worksheets, saved on the pit so that every screen
 can open it. One ships with openlaps and cannot be changed: *Default*. Use
 **Save as** to make your own from it.
@@ -97,8 +110,8 @@ Then the dashboard is removed in its own change.
 
 | Dashboard | Worksheet of *Default* | State |
 | --- | --- | --- |
-| Car: traces | Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Ready to try. The counter-based fuel remaining line is not a channel and is not shown |
-| Car: live | Live | Readouts ready to try, with lap number and last and best lap. Missing: fuel remaining, firing alerts |
+| Car: traces | Driver inputs, Engine, Temperatures and pressures, Fuel and electrical | Ready to try, with fuel remaining, burn per lap and laps to dry from the strategy service |
+| Car: live | Live | Readouts ready to try, with lap number, last and best lap, fuel remaining, and firing alerts in the page header |
 | Driver | Lap review | Ready to try: traces with section names, time lost, track map, g-g and the corner table |
 | Reliability | Reliability | Ready to try. Knock is shown as its level, not as a count |
 | Pit wall, Strategy, Session report, System status | None | Stay in Grafana: they are tables, clocks and status, not traces |

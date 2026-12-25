@@ -156,6 +156,57 @@ def carry_in_parameters(vehicle: str, channels: list[str], from_ms: float) -> di
     }
 
 
+# Channels the pit works out, not the car: the strategy service's fuel
+# figures, one row per evaluation (a lap, a pit stop, the end of a session).
+# Name, then the column of v_strategy_history and its units. A NULL is part
+# of the answer: it says the value before it no longer stands.
+PIT_CHANNELS: dict[str, tuple[str, str]] = {
+    "strategy.fuel_remaining_l": ("fuel_remaining_l", "L"),
+    "strategy.burn_l_per_lap": ("burn_l_per_lap", "L/lap"),
+    "strategy.laps_to_dry": ("laps_to_dry_lo", "laps"),
+}
+_PIT_VALUES = ", ".join(f"('{name}', s.{column})" for name, (column, _) in PIT_CHANNELS.items())
+_PIT_FROM = f"""
+FROM v_strategy_history s
+CROSS JOIN LATERAL (VALUES {_PIT_VALUES}) AS c(channel, value)
+WHERE s.vehicle_id = %(vehicle)s
+  AND c.channel = ANY(%(channels)s)
+"""
+_PIT_COLUMNS = """c.channel,
+       (extract(epoch FROM s.time) * 1000)::float8 AS t,
+       c.value::float8 AS avg,
+       c.value::float8 AS min,
+       c.value::float8 AS max"""
+# Every evaluation in the range: there are a few a lap, so none are bucketed.
+PIT_SQL = f"""
+SELECT {_PIT_COLUMNS}
+{_PIT_FROM}
+  AND s.time >= %(start)s AND s.time < %(stop)s
+ORDER BY 1, 2
+"""
+PIT_CARRY_IN_SQL = f"""
+SELECT DISTINCT ON (c.channel) {_PIT_COLUMNS}
+{_PIT_FROM}
+  AND s.time >= %(earliest)s AND s.time < %(start)s
+ORDER BY c.channel, s.time DESC
+"""
+# Where a replay goes on after a stretch with nothing in it.
+PIT_NEXT_SQL = f"""
+SELECT (extract(epoch FROM min(s.time)) * 1000)::float8
+{_PIT_FROM}
+  AND s.time >= %(start)s
+"""
+
+
+def pit_parameters(
+    vehicle: str, channels: list[str], from_ms: float, to_ms: float
+) -> dict[str, object]:
+    """Bind values for `PIT_SQL` and `PIT_CARRY_IN_SQL`."""
+    values = carry_in_parameters(vehicle, channels, from_ms)
+    values["stop"] = datetime.fromtimestamp(to_ms / 1000.0, UTC)
+    return values
+
+
 def statement(chosen: HistoryPlan) -> str:
     """The SQL for a plan. Every relation named here is a stable view."""
     if chosen.source == SOURCE_MINUTE:
@@ -189,21 +240,23 @@ def shape(
     """Rows in time order within each channel, as the per-channel arrays the page reads.
 
     Values are put into display units by ``conversions``, by channel name.
+    A `PIT_CHANNELS` value of None is kept: the page shows nothing from then
+    until the next value.
 
     Raw samples carry no ``min`` and ``max``: both equal ``avg``, and the
     page reads them so.
     """
     spread = chosen.source != SOURCE_RAW
     names = ("t", "avg", "min", "max") if spread else ("t", "avg")
-    series: dict[str, dict[str, list[float]]] = {
+    series: dict[str, dict[str, list[float | None]]] = {
         name: {column: [] for column in names} for name in channels
     }
     for channel, t, avg, low, high in rows:
         columns = series.get(channel)
-        if columns is None or avg is None:
+        if columns is None or (avg is None and channel not in PIT_CHANNELS):
             continue
         conversion = conversions.get(channel) if conversions else None
-        if conversion is not None:
+        if conversion is not None and avg is not None:
             avg, low, high = (conversion.apply(value) for value in (avg, low, high))
         columns["t"].append(t)
         columns["avg"].append(avg)

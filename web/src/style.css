@@ -220,6 +220,36 @@ select {
   background: var(--good);
 }
 
+.alerts {
+  padding: 2px 9px;
+  border-radius: 3px;
+  color: var(--text-secondary);
+  text-decoration: none;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alerts[data-state="hidden"] {
+  display: none;
+}
+
+.alerts[data-state="unknown"] {
+  color: var(--warning);
+}
+
+.alerts[data-state="warning"] {
+  background: var(--warning);
+  color: #111;
+  font-weight: 600;
+}
+
+.alerts[data-state="critical"] {
+  background: #e5484d;
+  color: #fff;
+  font-weight: 600;
+}
+
 #dock {
   flex: 1;
   min-height: 0;

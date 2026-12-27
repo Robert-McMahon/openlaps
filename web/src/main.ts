@@ -22,6 +22,7 @@ import { GgPanel, ggPanels } from "./gg";
 import { MapPanel, mapPanels } from "./map";
 import { ReadoutsPanel, readoutPanels } from "./readouts";
 import type { Section } from "./sections";
+import { alertsStrip } from "./alerts";
 import { Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
 
@@ -948,7 +949,13 @@ async function main(): Promise<void> {
     el("div", { className: "title" }, "Workbench ", el("span", {}, info.vehicle)),
     workbookBar,
     tabs,
-    el("div", { className: "status" }, el("span", {}, dot, statusText), perfText),
+    el(
+      "div",
+      { className: "status" },
+      alertsStrip(info.alerts_url.replace("{host}", location.hostname)),
+      el("span", {}, dot, statusText),
+      perfText,
+    ),
   );
   document.getElementById("toolbar")!.append(
     el("div", { className: "group segmented" }, ...kindButtons.map(([, b]) => b)),

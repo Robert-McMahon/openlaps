@@ -404,6 +404,15 @@ function fillSeries(
   let lastT = NaN;
   series.forRange(start, end, (t, lo, hi, v) => {
     const x = xOf(t);
+    if (Number.isNaN(v)) {
+      // The value stopped standing here: hold the last one up to now and stop.
+      if (!Number.isNaN(column)) {
+        ctx.fillRect(column, top, thickness, bottom - top + thickness);
+        if (t - lastT <= hold) ctx.fillRect(column, lastY, x - column, thickness);
+      }
+      column = NaN;
+      return;
+    }
     const yHi = yOf(hi);
     const yLo = yOf(lo);
     if (x === column) {

@@ -35,9 +35,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import time
+import urllib.request
 from array import array
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -78,6 +80,8 @@ _FLUSH_INTERVAL_S = 0.05
 _STATUS_INTERVAL_S = 1.0
 _REGISTRY_SCAN_TIMEOUT_S = 1.0
 _REGISTRY_RESCAN_MIN_S = 5.0
+# How often a live page is sent new strategy evaluations.
+_PIT_POLL_S = 2.0
 # Seconds of wall time one replay query covers.
 _REPLAY_SLICE_S = 2.0
 _REPLAY_SQL = """
@@ -140,6 +144,8 @@ class WorkbenchSettings:
     data_dir: Path
     camera_url: str
     session_control_url: str
+    notifier_url: str
+    alerts_url: str
     display: DisplayConfig = field(default_factory=DisplayConfig)
 
     @classmethod
@@ -180,6 +186,10 @@ class WorkbenchSettings:
             session_control_url=env.get(
                 "OPENLAPS_WORKBENCH_SESSION_URL", "http://{host}:8080/"
             ).strip(),
+            # Where this service reads what is firing; empty turns the strip off.
+            notifier_url=env.get("OPENLAPS_WORKBENCH_NOTIFIER_URL", "").strip().rstrip("/"),
+            # Where the page sends someone to acknowledge an alert.
+            alerts_url=env.get("OPENLAPS_WORKBENCH_ALERTS_URL", "http://{host}:8086/").strip(),
             display=load_display(env.get("OPENLAPS_WORKBENCH_CONFIG", "").strip() or None),
         )
 
@@ -303,6 +313,8 @@ class Workbench:
         display = self.settings.display
         listed: list[dict[str, object]] = []
         for channel in sorted(registry.channels, key=lambda channel: channel.name):
+            if channel.name in history.PIT_CHANNELS:
+                continue
             if channel.type == pb.ValueType.STRING:
                 continue
             conversion = display.conversion(channel.name, channel.units)
@@ -318,6 +330,12 @@ class Workbench:
             if channel.name in display.lap_times:
                 entry["format"] = "lap_time"
             listed.append(entry)
+        # What the pit works out. One value an evaluation, so each stands
+        # until the next.
+        listed.extend(
+            {"name": name, "units": units, "held": True}
+            for name, (_, units) in history.PIT_CHANNELS.items()
+        )
         # Calculated channels, where this car sends what they are made from.
         units = {str(entry["name"]): str(entry["units"]) for entry in listed}
         for name, rule in sorted(display.calculated.items()):
@@ -365,6 +383,8 @@ class Workbench:
                 return _json({"channels": self.channels()})
             if url.path == "/api/history":
                 return await self._history(parse_qs(url.query))
+            if url.path == "/api/alerts":
+                return _json(await self._alerts())
             if url.path == "/api/sessions":
                 return await self._sessions()
             if url.path == "/api/laps":
@@ -405,7 +425,38 @@ class Workbench:
             "replay_rates": list(_REPLAY_RATES),
             "camera_url": self.settings.camera_url,
             "session_control_url": self.settings.session_control_url,
+            "alerts_url": self.settings.alerts_url,
         }
+
+    async def _alerts(self) -> dict[str, object]:
+        """What is firing, as the notifier has it. The page cannot ask it directly."""
+        base = self.settings.notifier_url
+        if not base:
+            return {"available": False}
+
+        def read() -> dict:
+            with urllib.request.urlopen(f"{base}/alerts", timeout=2.0) as reply:  # noqa: S310
+                return json.load(reply)
+
+        try:
+            snapshot = await asyncio.to_thread(read)
+            active = [
+                {
+                    "name": str(entry.get("name", "")),
+                    "summary": str(entry.get("summary") or ""),
+                    "severity": str(entry.get("severity", "")),
+                    "age_s": entry.get("age_s"),
+                    "acknowledged": entry.get("acked_at") is not None,
+                }
+                for entry in snapshot["active"]
+            ]
+            watching = snapshot.get("heartbeat", {}).get("ok")
+        except Exception as exc:  # noqa: BLE001 - the strip says the notifier is away
+            logger.warning("workbench: notifier unavailable: %s", exc)
+            return {"available": True, "reachable": False, "active": []}
+        # `watching` is False when Grafana has stopped sending its heartbeat:
+        # an empty list then means nothing is being evaluated, not all clear.
+        return {"available": True, "reachable": True, "watching": watching, "active": active}
 
     async def _history(self, query: dict[str, list[str]]) -> Response:
         try:
@@ -422,14 +473,25 @@ class Workbench:
         except (KeyError, IndexError, ValueError) as exc:
             return _json({"error": f"bad request: {exc}"}, HTTPStatus.BAD_REQUEST)
         assert self.pool is not None
+        sent = [c for c in channels if c not in history.PIT_CHANNELS]
+        worked_out = [c for c in channels if c in history.PIT_CHANNELS]
         try:
             async with self.pool.connection(timeout=3.0) as conn:
-                cursor = await conn.execute(
-                    history.statement(chosen),
-                    history.parameters(chosen, self.settings.vehicle, channels, from_ms, to_ms),
-                )
-                rows = await cursor.fetchall()
-                held = [c for c in channels if c in self.settings.display.held]
+                rows: list[tuple] = []
+                if sent:
+                    cursor = await conn.execute(
+                        history.statement(chosen),
+                        history.parameters(chosen, self.settings.vehicle, sent, from_ms, to_ms),
+                    )
+                    rows = await cursor.fetchall()
+                if worked_out:
+                    bound = history.pit_parameters(
+                        self.settings.vehicle, worked_out, from_ms, to_ms
+                    )
+                    for sql in (history.PIT_SQL, history.PIT_CARRY_IN_SQL):
+                        cursor = await conn.execute(sql, bound)
+                        rows = await cursor.fetchall() + rows
+                held = [c for c in sent if c in self.settings.display.held]
                 if held:
                     cursor = await conn.execute(
                         history.CARRY_IN_SQL,
@@ -665,6 +727,7 @@ class _Session:
             ordered_consumer=True,
             deliver_policy=api.DeliverPolicy.NEW,
         )
+        pit = asyncio.create_task(self._run_pit_channels())
         try:
             while True:
                 try:
@@ -675,7 +738,43 @@ class _Session:
                 if batch is not None:
                     self._take(batch)
         finally:
+            pit.cancel()
             await _quietly(subscription.unsubscribe())
+
+    async def _run_pit_channels(self) -> None:
+        """Send what the pit works out as it is stored. It is not on the stream."""
+        seen_ms = time.time() * 1000.0
+        while True:
+            await asyncio.sleep(_PIT_POLL_S)
+            names = [name for name in self.wanted if name in history.PIT_CHANNELS]
+            if not names:
+                continue
+            try:
+                rows = await self._pit_rows(names, seen_ms, time.time() * 1000.0 + 86_400_000.0)
+            except Exception as exc:  # noqa: BLE001 - the next poll tries again
+                logger.warning("workbench: strategy poll failed: %s", exc)
+                continue
+            for channel, t_ms, value in rows:
+                seen_ms = max(seen_ms, t_ms + 1.0)
+                index = self.wanted.get(channel)
+                if index is not None:
+                    self.buffer.extend((float(index), t_ms, value))
+
+    async def _pit_rows(
+        self, names: list[str], from_ms: float, to_ms: float
+    ) -> list[tuple[str, float, float]]:
+        """Strategy values in a stretch of time; NaN where one stopped standing."""
+        workbench = self.workbench
+        assert workbench.pool is not None
+        async with workbench.pool.connection(timeout=5.0) as conn:
+            cursor = await conn.execute(
+                history.PIT_SQL,
+                history.pit_parameters(workbench.settings.vehicle, names, from_ms, to_ms),
+            )
+            return [
+                (channel, t_ms, math.nan if value is None else value)
+                for channel, t_ms, value, *_ in await cursor.fetchall()
+            ]
 
     async def _run_replay(self, from_ms: float, rate: float) -> None:
         """Play stored samples from ``from_ms`` on, at ``rate`` times real time.
@@ -696,6 +795,12 @@ class _Session:
                 await asyncio.sleep(0.2)
                 continue
             names = list(wanted)
+            worked_out = [name for name in names if name in history.PIT_CHANNELS]
+            pit_rows = (
+                await self._pit_rows(worked_out, position, position + slice_ms)
+                if worked_out
+                else []
+            )
             async with workbench.pool.connection(timeout=5.0) as conn:
                 cursor = await conn.execute(
                     _REPLAY_SQL, (vehicle, names, _utc(position), _utc(position + slice_ms))
@@ -706,6 +811,20 @@ class _Session:
                         _REPLAY_NEXT_SQL, (vehicle, names, _utc(position + slice_ms))
                     )
                     following = (await cursor.fetchone())[0]
+                    if worked_out:
+                        # A session can end long after the car's last sample.
+                        cursor = await conn.execute(
+                            history.PIT_NEXT_SQL,
+                            history.pit_parameters(
+                                vehicle, worked_out, position + slice_ms, position + slice_ms
+                            ),
+                        )
+                        evaluated = (await cursor.fetchone())[0]
+                        following = min(
+                            (t for t in (following, evaluated) if t is not None), default=None
+                        )
+            if pit_rows:
+                rows = sorted([*rows, *pit_rows], key=lambda row: row[1])
             if not rows:
                 if following is None:
                     # The end of what is stored: wait for more to arrive.

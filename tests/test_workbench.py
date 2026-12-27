@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import socket as sockets
+import threading
 import urllib.request
 from array import array
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import nats
@@ -84,6 +87,24 @@ def test_history_shape_sends_raw_samples_without_a_spread():
     chosen = history.HistoryPlan(history.SOURCE_RAW, 0.0)
     body = history.shape(chosen, ["car.rpm"], [("car.rpm", 1000.0, 3000.0, 3000.0, 3000.0)])
     assert body["series"]["car.rpm"] == {"t": [1000.0], "avg": [3000.0]}
+
+
+def test_history_shape_keeps_the_moment_a_strategy_value_ends():
+    fuel = "strategy.fuel_remaining_l"
+    rows = [
+        (fuel, 1000.0, 83.0, 83.0, 83.0),
+        (fuel, 2000.0, None, None, None),
+        ("car.rpm", 2000.0, None, None, None),
+    ]
+    chosen = history.HistoryPlan(history.SOURCE_SECOND, 1000)
+    series = history.shape(chosen, [fuel, "car.rpm"], rows)["series"]
+    assert series[fuel] == {
+        "t": [1000.0, 2000.0],
+        "avg": [83.0, None],
+        "min": [83.0, None],
+        "max": [83.0, None],
+    }
+    assert series["car.rpm"]["t"] == []
 
 
 def test_lap_detail_is_every_sample_for_an_ordinary_lap():
@@ -261,6 +282,7 @@ def test_the_shipped_workbook_names_catalog_channels():
             # timing.* and lap.* come from the vehicle's lap timing, not the catalog.
             channels = panel.get("channels", [])
             named = {c for c in channels if not c.startswith(("timing.", "lap."))}
+            named -= set(history.PIT_CHANNELS)
             # A calculated channel is defined in the display file, from catalog channels.
             calculated = _display().calculated
             for name in named & set(calculated):
@@ -368,6 +390,41 @@ def _telemetry_registry() -> pb.ChannelRegistry:
     return registry
 
 
+class _NotifierStub(BaseHTTPRequestHandler):
+    """Answers /alerts as the notifier does, with one alert firing."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        body = json.dumps(
+            {
+                "active": [
+                    {
+                        "fingerprint": "abc",
+                        "name": "Oil pressure low",
+                        "summary": "under 20 psi",
+                        "severity": "critical",
+                        "age_s": 12.0,
+                        "acked_at": None,
+                    }
+                ],
+                "heartbeat": {"ok": True},
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def _stub_notifier() -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotifierStub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 def _seed_samples(conn: psycopg.Connection) -> None:
     conn.execute(
         "INSERT INTO channels (vehicle_id, name, units, value_type) "
@@ -380,6 +437,17 @@ def _seed_samples(conn: psycopg.Connection) -> None:
         "       CASE WHEN c.name = 'car.rpm' THEN 3000 + i ELSE 363.15 END "
         "FROM generate_series(0, 19) i, channels c",
         (T0_MS,),
+    )
+    # What the strategy service stores: one evaluation before the samples
+    # above, one among them, and the empty one written when a session ends.
+    conn.execute(
+        "INSERT INTO strategy_state "
+        "(time, vehicle_id, trigger, rebase_confidence, burn_laps, fuel_remaining_l, "
+        " burn_l_per_lap) "
+        "SELECT to_timestamp(%s / 1000.0) + step * interval '1 s', %s, 'lap', 'moving', 3, "
+        "       fuel, 2.5 "
+        "FROM (VALUES (-90, 40.0), (1, 37.5), (1.5, NULL)) AS evaluation(step, fuel)",
+        (T0_MS, VEHICLE),
     )
     # Sent once a lap: the newest one is a minute before the samples above.
     conn.execute(
@@ -415,6 +483,7 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
         apply_migrations(conn)
         _seed_samples(conn)
     port = _free_port()
+    notifier = _stub_notifier()
     settings = WorkbenchSettings.from_env(
         {
             "OPENLAPS_VEHICLE_ID": VEHICLE,
@@ -423,6 +492,7 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             "OPENLAPS_WORKBENCH_HOST": "127.0.0.1",
             "OPENLAPS_WORKBENCH_PORT": str(port),
             "OPENLAPS_WORKBENCH_DATA": str(tmp_path),
+            "OPENLAPS_WORKBENCH_NOTIFIER_URL": f"http://127.0.0.1:{notifier.server_port}",
             "OPENLAPS_WORKBENCH_CONFIG": str(REPO / "deploy/pit-config/workbench.yaml"),
             # The role the deployed service is given.
             "TIMESCALE_DSN": make_conninfo(
@@ -463,11 +533,17 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 ("car.rpm", "RPM"),
                 ("lap.last_time", "s"),
                 ("lap.number", ""),
+                ("strategy.fuel_remaining_l", "L"),
+                ("strategy.burn_l_per_lap", "L/lap"),
+                ("strategy.laps_to_dry", "laps"),
             ]
             assert [(c.get("held"), c.get("format")) for c in listed] == [
                 (None, None),
                 (None, None),
                 (True, "lap_time"),
+                (True, None),
+                (True, None),
+                (True, None),
                 (True, None),
             ]
             assert listed[1]["limits"] == {"warn_above": 6500, "critical_above": 7000}
@@ -483,6 +559,44 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
             assert series["lap.number"] == {"t": [T0_MS - 60_000], "avg": [6.0]}
             assert len(series["car.rpm"]["t"]) == 20
+
+            # What the pit works out comes from the strategy table: every
+            # evaluation in the range and the one standing when it starts.
+            query = (
+                "channels=strategy.fuel_remaining_l,strategy.laps_to_dry,car.rpm"
+                f"&from={T0_MS}&to={T0_MS + 2000}&points=1000"
+            )
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["strategy.fuel_remaining_l"] == {
+                "t": [T0_MS - 90_000, T0_MS + 1000, T0_MS + 1500],
+                "avg": [40.0, 37.5, None],
+            }
+            assert series["strategy.laps_to_dry"]["avg"] == [None, None, None]
+            assert len(series["car.rpm"]["t"]) == 20
+
+            # After the session has ended, its last figure is not carried in.
+            query = (
+                f"channels=strategy.fuel_remaining_l&from={T0_MS + 60_000}"
+                f"&to={T0_MS + 62_000}&points=1000"
+            )
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["strategy.fuel_remaining_l"] == {"t": [T0_MS + 1500], "avg": [None]}
+
+            alerts = await asyncio.to_thread(get, "/api/alerts")
+            assert alerts == {
+                "available": True,
+                "reachable": True,
+                "watching": True,
+                "active": [
+                    {
+                        "name": "Oil pressure low",
+                        "summary": "under 20 psi",
+                        "severity": "critical",
+                        "age_s": 12.0,
+                        "acknowledged": False,
+                    }
+                ],
+            }
 
             sections = (await asyncio.to_thread(get, "/api/sections?track=Test-Track"))["sections"]
             assert [(s["name"], s["kind"]) for s in sections] == [
@@ -523,6 +637,41 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                     socket, lambda m: isinstance(m, array) and m[1] == T0_MS + 60_000
                 )
                 assert frame.tolist() == [0.0, T0_MS + 60_000, pytest.approx(80.0)]
+
+                # A strategy evaluation stored while the page is live reaches it.
+                await ask(op="channels", channels=["car.rpm", "strategy.fuel_remaining_l"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+
+                def evaluate(trigger: str, fuel: float | None) -> None:
+                    with psycopg.connect(timescale_dsn) as conn:
+                        conn.execute(
+                            "INSERT INTO strategy_state (time, vehicle_id, trigger, "
+                            "rebase_confidence, burn_laps, fuel_remaining_l) "
+                            "VALUES (now(), %s, %s, 'moving', 3, %s)",
+                            (VEHICLE, trigger, fuel),
+                        )
+
+                await asyncio.to_thread(evaluate, "lap", 31.5)
+                frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
+                assert frame[2] == 31.5
+                # So does the end of the session, as no value.
+                await asyncio.to_thread(evaluate, "idle", None)
+                frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
+                assert math.isnan(frame[2])
+
+                # A replay plays the same evaluations, the end included, and
+                # goes on to later ones with no samples from the car between.
+                await ask(op="channels", channels=["strategy.fuel_remaining_l"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+                await ask(op="replay", from_ms=T0_MS, rate=20.0)
+                played: list[float] = []
+                while len(played) < 12:
+                    frame = await _until(socket, lambda m: isinstance(m, array))
+                    played.extend(frame)
+                assert played[1:5:3] == [T0_MS + 1000, T0_MS + 1500]
+                assert played[2:12:3] == pytest.approx(
+                    [37.5, math.nan, 31.5, math.nan], nan_ok=True
+                )
 
                 await ask(op="workbook.save", id="mine", ref=1, document=_workbook("Mine"))
                 reply = await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "reply")

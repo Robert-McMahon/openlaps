@@ -659,12 +659,22 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 frame = await _until(socket, lambda m: isinstance(m, array) and m[0] == 1.0)
                 assert math.isnan(frame[2])
 
+                # A replay that starts in a stretch with nothing in it goes on
+                # to the first sample after, and plays from there.
+                await ask(op="channels", channels=["lap.number"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+                await ask(op="replay", from_ms=T0_MS - 600_000, rate=20.0)
+                played: list[float] = []
+                while len(played) < 6:
+                    played.extend(await _until(socket, lambda m: isinstance(m, array)))
+                assert played[:6] == [0.0, T0_MS - 120_000, 5.0, 0.0, T0_MS - 60_000, 6.0]
+
                 # A replay plays the same evaluations, the end included, and
                 # goes on to later ones with no samples from the car between.
                 await ask(op="channels", channels=["strategy.fuel_remaining_l"])
                 await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
                 await ask(op="replay", from_ms=T0_MS, rate=20.0)
-                played: list[float] = []
+                played = []
                 while len(played) < 12:
                     frame = await _until(socket, lambda m: isinstance(m, array))
                     played.extend(frame)

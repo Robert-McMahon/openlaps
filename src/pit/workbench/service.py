@@ -53,6 +53,7 @@ from google.protobuf.message import DecodeError
 from nats.aio.client import Client as NatsClient
 from nats.aio.msg import Msg
 from nats.js import JetStreamContext, api
+from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
@@ -91,11 +92,26 @@ WHERE vehicle_id = %s AND channel = ANY(%s) AND time >= %s AND time < %s
   AND value IS NOT NULL
 ORDER BY time
 """
-_REPLAY_NEXT_SQL = """
+# Where a replay goes on after a stretch with nothing in it. The minute is
+# found in the one-minute aggregates, which is quick however much is stored
+# after it; the raw samples are then read for that minute alone. Asking the
+# raw samples for their earliest time reads every sample to the end of the
+# archive.
+_REPLAY_NEXT_MINUTE_SQL = """
+SELECT (extract(epoch FROM min(time)) * 1000)::float8
+FROM v_samples_1m_named
+WHERE vehicle_id = %s AND channel = ANY(%s) AND time >= %s
+"""
+_REPLAY_NEXT_IN_SQL = """
 SELECT (extract(epoch FROM min(time)) * 1000)::float8
 FROM v_samples_named
-WHERE vehicle_id = %s AND channel = ANY(%s) AND time >= %s AND value IS NOT NULL
+WHERE vehicle_id = %s AND channel = ANY(%s) AND time >= %s AND time < %s
+  AND value IS NOT NULL
 """
+_MINUTE_MS = 60_000.0
+# Minutes the aggregates name in which the raw samples have nothing to play,
+# after which the replay moves on and looks again from there.
+_REPLAY_NEXT_TRIES = 5
 _SESSIONS_SQL = """
 SELECT session_id, session_type, track_name,
        (extract(epoch FROM min(lap_start_at)) * 1000)::float8,
@@ -807,10 +823,7 @@ class _Session:
                 )
                 rows = await cursor.fetchall()
                 if not rows:
-                    cursor = await conn.execute(
-                        _REPLAY_NEXT_SQL, (vehicle, names, _utc(position + slice_ms))
-                    )
-                    following = (await cursor.fetchone())[0]
+                    following = await _next_sample_ms(conn, vehicle, names, position + slice_ms)
                     if worked_out:
                         # A session can end long after the car's last sample.
                         cursor = await conn.execute(
@@ -909,6 +922,35 @@ class _Session:
             await self.connection.send(json.dumps(value))
         except ConnectionClosed:
             pass
+
+
+async def _next_sample_ms(
+    conn: AsyncConnection, vehicle: str, names: list[str], after_ms: float
+) -> float | None:
+    """When the named channels next have a sample at or after ``after_ms``.
+
+    None when nothing is stored after it. A time with no sample at it is
+    returned when the aggregates keep naming minutes that hold nothing to
+    play; the replay looks again from there.
+    """
+    search = after_ms
+    for _ in range(_REPLAY_NEXT_TRIES):
+        # A bucket is stamped with its start, so the minute `search` is in counts.
+        cursor = await conn.execute(
+            _REPLAY_NEXT_MINUTE_SQL, (vehicle, names, _utc(search // _MINUTE_MS * _MINUTE_MS))
+        )
+        minute = (await cursor.fetchone())[0]
+        if minute is None:
+            return None
+        cursor = await conn.execute(
+            _REPLAY_NEXT_IN_SQL,
+            (vehicle, names, _utc(max(search, minute)), _utc(minute + _MINUTE_MS)),
+        )
+        found = (await cursor.fetchone())[0]
+        if found is not None:
+            return found
+        search = minute + _MINUTE_MS
+    return search
 
 
 def _same_origin(headers: Headers) -> bool:

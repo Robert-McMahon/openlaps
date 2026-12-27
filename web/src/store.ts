@@ -144,13 +144,16 @@ export class Series {
   /** Visit points in time order from the last one at or before `from` up to `to`. */
   forRange(from: number, to: number, visit: (t: number, lo: number, hi: number, v: number) => void): void {
     const hEnd = this.histEnd();
-    let i = Math.max(lowerBound(this.histT, hEnd, from) - 1, 0);
+    let i = lowerBound(this.histT, hEnd, from);
+    let j = lowerBound(this.tailT, this.tailN, from);
+    // One carry-in point: the newest before `from`, from whichever holds it.
+    // While a chart follows the car, history can end well before `from`;
+    // its last point is then not the one in force there.
+    if (j > 0 && (i === 0 || this.histT[i - 1] < this.tailT[j - 1])) j--;
+    else if (i > 0) i--;
     for (; i < hEnd && this.histT[i] <= to; i++) {
       visit(this.histT[i], this.histMin[i], this.histMax[i], this.histAvg[i]);
     }
-    let j = lowerBound(this.tailT, this.tailN, from);
-    // The carry-in point, unless history already supplied one.
-    if (j > 0 && (hEnd === 0 || this.histT[hEnd - 1] < this.tailT[j - 1])) j--;
     for (; j < this.tailN && this.tailT[j] <= to; j++) {
       const v = this.tailV[j];
       visit(this.tailT[j], v, v, v);

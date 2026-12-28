@@ -21,6 +21,7 @@ const PADDING = 28;
 const MIN_EXTENT_M = 60;
 const METRES_PER_DEGREE = 111_320;
 const HOVER_REACH_PX = 40;
+const LEAST_STEP_PX = 0.5;
 
 interface Line {
   lat: Float64Array;
@@ -236,10 +237,12 @@ export class MapPanel implements IContentRenderer {
     this.setLegend(lapView, reference !== null);
 
     let bounds: Bounds | null = null;
+    // The whole track frames a lap, so the map holds still while it is driven
+    // and every corner has its name from the start.
+    const frame = lapView ? this.lapLine(store.lapShape("frame")) : null;
     if (lapView) {
       if (main) bounds = widen(bounds, main);
-      // The whole track frames a lap being driven, so the map holds still.
-      const frame = store.onLiveLap ? this.lapLine(store.lapShape("frame")) : reference;
+      if (reference) bounds = widen(bounds, reference);
       if (frame) bounds = widen(bounds, frame);
     } else {
       const key = `${store.kind}|${store.epoch}`;
@@ -282,8 +285,18 @@ export class MapPanel implements IContentRenderer {
     const stroke = (from: number, to: number, x: (i: number) => number, y: (i: number) => number) => {
       if (to - from < 1) return;
       ctx.beginPath();
-      ctx.moveTo(x(from), y(from));
-      for (let i = from + 1; i <= to; i++) ctx.lineTo(x(i), y(i));
+      let atX = x(from);
+      let atY = y(from);
+      ctx.moveTo(atX, atY);
+      for (let i = from + 1; i <= to; i++) {
+        const nextX = x(i);
+        const nextY = y(i);
+        // A car in the pits is thousands of points in one place, slow to draw.
+        if (i < to && Math.abs(nextX - atX) < LEAST_STEP_PX && Math.abs(nextY - atY) < LEAST_STEP_PX) continue;
+        ctx.lineTo(nextX, nextY);
+        atX = nextX;
+        atY = nextY;
+      }
       ctx.stroke();
     };
 
@@ -309,7 +322,9 @@ export class MapPanel implements IContentRenderer {
     ctx.lineWidth = 2;
     stroke(lapView ? first : 0, lapView ? last : main.n - 1, (i) => px[i], (i) => py[i]);
 
-    if (lapView) this.nameCorners(ctx, main, px, py);
+    if (frame) {
+      this.nameCorners(ctx, frame, Float32Array.from(frame.lon.subarray(0, frame.n), xOf), Float32Array.from(frame.lat.subarray(0, frame.n), yOf));
+    }
 
     const dot = (x: number, y: number, colour: string, radius: number) => {
       ctx.beginPath();
@@ -354,7 +369,7 @@ export class MapPanel implements IContentRenderer {
       cx += px[i] / line.n;
       cy += py[i] / line.n;
     }
-    for (const stretch of this.store.stretches()) {
+    for (const stretch of this.store.frameStretches()) {
       if (stretch.kind !== "corner" || named.has(stretch.name)) continue;
       const from = Math.max(indexAt(line, stretch.from), 0);
       const to = Math.max(indexAt(line, stretch.to), 0);

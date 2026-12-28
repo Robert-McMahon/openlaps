@@ -69,3 +69,12 @@ test("time lost is the lap less the reference, and absent without one", () => {
   assert.equal(cornerRows([corner], lap, null)[0].lost, null);
   assert.equal(cornerRows([corner], null, null)[0].lap, null);
 });
+
+test("a section the car did not drive all of has no figures", () => {
+  const lap = lapOf(1000, () => 20);
+  assert.equal(figures(corner, { ...lap, to: 250 }), null); // into the pits
+  assert.equal(figures(corner, { ...lap, from: 150 }), null); // out of them
+  assert.ok(figures(corner, { ...lap, from: 90, to: 320 }));
+  // Two laps never measure quite the same.
+  assert.ok(figures(overTheLine, { ...lap, to: 995 }));
+});

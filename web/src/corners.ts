@@ -55,14 +55,15 @@ export class CornersPanel implements IContentRenderer {
     if (store.sections.length === 0) {
       return this.say("no-sections", "No sections are loaded for this track (tools/track_sections.py)");
     }
-    const mine = lap.line(SPEED_CHANNEL);
+    const mine = lap.line(SPEED_CHANNEL, store.frame());
     if (!mine) return this.say("loading", "Loading the lap");
-    const theirs = reference?.line(SPEED_CHANNEL) ?? null;
+    const theirs = reference?.line(SPEED_CHANNEL, store.frame()) ?? null;
     // Rebuilt only when what it is worked out from changes.
     const key = [
       lap.session,
       lap.info.lap,
       lap.distVersion,
+      store.frame()?.distVersion ?? "",
       reference?.info.lap ?? "",
       theirs ? reference!.distVersion : "",
       store.sections.length,
@@ -127,7 +128,7 @@ export class CornersPanel implements IContentRenderer {
     if (withReference) {
       const foot = doc.createElement("tfoot");
       const tr = doc.createElement("tr");
-      tr.append(cell("td", "Whole lap", "name"), lostCell(doc, total));
+      tr.append(cell("td", rows.every((row) => row.lap) ? "Whole lap" : "Sections driven", "name"), lostCell(doc, total));
       const rest = cell("td", "");
       rest.colSpan = 8;
       tr.append(rest);

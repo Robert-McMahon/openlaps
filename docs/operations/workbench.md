@@ -30,6 +30,17 @@ once its first lap is complete.
 
 **Replay from** starts a replay at an exact time.
 
+A pit stop separates two laps:
+
+| Lap | Runs | Time | Driver and stint |
+| --- | --- | --- | --- |
+| in lap | From the start/finish line to the pit entry | None | The driver going into the pits |
+| stop + out lap | From the pit entry to the next crossing of the line | The stop and the out lap together | The driver coming out |
+
+Where the pit lane crosses the line, laps end at the line in the pits as well.
+The Grafana dashboards count a stop and the laps either side of it as one lap,
+so after the first stop their lap numbers are lower than the workbench's.
+
 ### Live against a reference lap
 
 In the Live view, **Axis: Distance** draws the lap being driven against a
@@ -76,7 +87,7 @@ both views give the same delta.
 | --- | --- |
 | Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |
 | Readouts | Up to 24 channels as large values, coloured by their limits |
-| Track map | The line driven. In a lap view each corner is named beside it |
+| Track map | The line driven. In a lap view each corner is named beside it, wherever the car has got to |
 | g-g | Cornering g across, acceleration up and braking down, a point per tenth of a second |
 | Corners | Each section of the lap: time lost to the reference lap, and entry, minimum and exit speed. Click a row to show that section |
 | Car camera, session control | The other pit pages, embedded |

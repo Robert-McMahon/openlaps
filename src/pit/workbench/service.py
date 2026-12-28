@@ -112,25 +112,71 @@ _MINUTE_MS = 60_000.0
 # Minutes the aggregates name in which the raw samples have nothing to play,
 # after which the replay moves on and looks again from there.
 _REPLAY_NEXT_TRIES = 5
-_SESSIONS_SQL = """
+# A pit lane that does not cross the start/finish line leaves the lap into the
+# pits, the stop and the lap out of them as one lap, under the driver who got
+# in. It is two here, as race timing has it: the in lap ends at the pit entry,
+# has no time and belongs to the driver who drove it; the lap from the pit
+# entry to the next crossing is the stop and the out lap.
+_SPLIT_LAPS = """
+WITH stops AS MATERIALIZED (
+    SELECT vehicle_id, entry_at, exit_at
+    FROM v_pit_stops
+    WHERE vehicle_id = %(vehicle)s AND stop_type = 'unknown' AND NOT is_open
+), laps AS (
+    SELECT l.*, s.entry_at, s.exit_at,
+           lag(session_lap) OVER before AS lap_before,
+           lag(driver) OVER before AS driver_before,
+           lag(stint_number) OVER before AS stint_before
+    FROM v_session_laps l
+    LEFT JOIN LATERAL (
+        SELECT min(entry_at) AS entry_at, max(exit_at) AS exit_at
+        FROM stops
+        WHERE l.lap_kind = 'stop'
+          AND entry_at > l.lap_start_at AND exit_at <= l.crossed_at
+    ) s ON true
+    WHERE l.vehicle_id = %(vehicle)s AND l.session_id IS NOT NULL
+      AND l.lap_start_at IS NOT NULL
+    WINDOW before AS (PARTITION BY l.session_id ORDER BY l.session_lap)
+), split AS (
+    SELECT session_id, session_type, track_name, lap_start_at AS began, crossed_at AS ended,
+           NULL::timestamptz AS out_at, lap_time_s, lap_kind, clean, driver, stint_number
+    FROM laps WHERE entry_at IS NULL
+    UNION ALL
+    SELECT session_id, session_type, track_name, lap_start_at, entry_at, NULL, NULL, 'in', false,
+           CASE WHEN lap_before IS NULL THEN driver ELSE driver_before END,
+           CASE WHEN lap_before IS NULL THEN stint_number ELSE stint_before END
+    FROM laps WHERE entry_at IS NOT NULL
+    UNION ALL
+    SELECT session_id, session_type, track_name, entry_at, crossed_at, exit_at,
+           extract(epoch FROM crossed_at - entry_at), 'stop', false, driver, stint_number
+    FROM laps WHERE entry_at IS NOT NULL
+)
+"""
+_SESSIONS_SQL = (
+    _SPLIT_LAPS
+    + """
 SELECT session_id, session_type, track_name,
-       (extract(epoch FROM min(lap_start_at)) * 1000)::float8,
-       (extract(epoch FROM max(crossed_at)) * 1000)::float8,
+       (extract(epoch FROM min(began)) * 1000)::float8,
+       (extract(epoch FROM max(ended)) * 1000)::float8,
        count(*)
-FROM v_session_laps
-WHERE vehicle_id = %s AND session_id IS NOT NULL AND lap_start_at IS NOT NULL
+FROM split
 GROUP BY 1, 2, 3
 ORDER BY 4 DESC
 """
-_LAPS_SQL = """
-SELECT session_lap,
-       (extract(epoch FROM lap_start_at) * 1000)::float8,
-       (extract(epoch FROM crossed_at) * 1000)::float8,
-       lap_time_s, lap_kind, clean, driver, stint_number
-FROM v_session_laps
-WHERE vehicle_id = %s AND session_id = %s AND lap_start_at IS NOT NULL
-ORDER BY session_lap
+)
+_LAPS_SQL = (
+    _SPLIT_LAPS
+    + """
+SELECT row_number() OVER (ORDER BY ended),
+       (extract(epoch FROM began) * 1000)::float8,
+       (extract(epoch FROM ended) * 1000)::float8,
+       (extract(epoch FROM out_at) * 1000)::float8,
+       lap_time_s::float8, lap_kind, clean, driver, stint_number
+FROM split
+WHERE session_id = %(session)s
+ORDER BY ended
 """
+)
 # Fractions of a lap, not metres: the car's lap distance runs a little short
 # or long of the map the sections were drawn on.
 _SECTIONS_SQL = """
@@ -541,7 +587,7 @@ class Workbench:
 
     async def _sessions(self) -> Response:
         """Sessions that have laps, newest first."""
-        rows = await self._rows(_SESSIONS_SQL, (self.settings.vehicle,))
+        rows = await self._rows(_SESSIONS_SQL, {"vehicle": self.settings.vehicle})
         if rows is None:
             return _json({"error": "sessions unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
         return _json(
@@ -561,11 +607,11 @@ class Workbench:
         )
 
     async def _laps(self, query: dict[str, list[str]]) -> Response:
-        """The laps of one session, in crossing order."""
+        """The laps of one session, in the order driven."""
         session = query.get("session", [""])[0]
         if not session:
             return _json({"error": "bad request: name a session"}, HTTPStatus.BAD_REQUEST)
-        rows = await self._rows(_LAPS_SQL, (self.settings.vehicle, session))
+        rows = await self._rows(_LAPS_SQL, {"vehicle": self.settings.vehicle, "session": session})
         if rows is None:
             return _json({"error": "laps unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
         return _json(
@@ -575,13 +621,14 @@ class Workbench:
                         "lap": lap,
                         "start_ms": start_ms,
                         "end_ms": end_ms,
+                        "out_ms": out_ms,
                         "time_s": time_s,
                         "kind": kind,
                         "clean": bool(clean),
                         "driver": driver,
                         "stint": stint,
                     }
-                    for lap, start_ms, end_ms, time_s, kind, clean, driver, stint in rows
+                    for lap, start_ms, end_ms, out_ms, time_s, kind, clean, driver, stint in rows
                 ]
             }
         )

@@ -9,6 +9,8 @@ export interface LapInfo {
   lap: number;
   start_ms: number;
   end_ms: number;
+  /** When the car left the pits, in a lap that starts at the pit entry. */
+  out_ms?: number | null;
   time_s: number | null;
   kind: string;
   clean: boolean;
@@ -53,6 +55,8 @@ export class LapData {
   readonly info: LapInfo;
   /** The reference lap whose line places this one, or null for its own distance. */
   private aligned: { to: Ruler; source: unknown } | null = null;
+  /** The first place the lap was on the track, for a lap that starts in the pits. */
+  private found = 0;
   private ownRuler: { source: unknown; ruler: Ruler | null } | null = null;
 
   constructor(session: string, info: LapInfo) {
@@ -89,15 +93,25 @@ export class LapData {
     if (this.aligned?.to === ruler && this.aligned.source === lat) return;
     this.aligned = { to: ruler, source: lat };
     const placer = new Placer(ruler);
-    placer.startAtLine();
+    // A lap that starts in the pits is at the line until it leaves them, and
+    // is then looked for.
+    const out = this.info.out_ms ?? null;
+    if (out === null) placer.startAtLine();
+    else placer.seek();
+    this.found = out === null ? 0 : Infinity;
     const t = new Float64Array(lat.t.length);
     const x = new Float64Array(lat.t.length);
     let n = 0;
     for (let i = 0; i < lat.t.length; i++) {
       if (lat.t[i] < this.rawT[0]) continue;
       const metres = interpolate(this.rawT, this.rawD, this.rawT.length, lat.t[i]);
+      const place =
+        out !== null && lat.t[i] < out
+          ? NaN
+          : placer.place(lat.avg[i], interpolate(lon.t, lon.avg, lon.t.length, lat.t[i]), metres);
+      if (place < this.found) this.found = place;
       t[n] = lat.t[i];
-      x[n] = placer.place(lat.avg[i], interpolate(lon.t, lon.avg, lon.t.length, lat.t[i]), metres);
+      x[n] = Number.isNaN(place) ? 0 : place;
       n++;
     }
     if (n < 2) this.useDistance(this.rawT, this.rawD);
@@ -122,6 +136,15 @@ export class LapData {
     for (let i = 1; i < Math.min(n, 50); i++) if (columns.avg[i] < columns.avg[first]) first = i;
     this.rawT = columns.t.slice(first);
     this.rawD = columns.avg.slice(first);
+    const out = this.info.out_ms ?? null;
+    if (out !== null) {
+      // The distance counts on from the lap before, or starts again with the
+      // car's computer: only what follows the pit exit is of this lap.
+      const from = lowerBound(columns.t, n, out);
+      const base = from < n ? columns.avg[from] : 0;
+      this.rawT = Float64Array.of(this.info.start_ms, ...columns.t.slice(from));
+      this.rawD = Float64Array.of(0, ...columns.avg.slice(from).map((metres) => metres - base));
+    }
     for (let i = 1; i < this.rawD.length; i++) {
       if (this.rawD[i] < this.rawD[i - 1]) this.rawD[i] = this.rawD[i - 1];
     }
@@ -135,6 +158,8 @@ export class LapData {
    */
   delta(reference: LapData, axis: Axis): Series | null {
     if (!this.ready("distance") || !reference.ready("distance")) return null;
+    // Most of a lap that starts in the pits is the stop.
+    if (this.info.out_ms || reference.info.out_ms) return null;
     const shared = Math.min(this.extent("distance"), reference.extent("distance"));
     const n = upperBound(this.distD, this.distD.length, shared);
     const x = new Float64Array(n);
@@ -160,6 +185,13 @@ export class LapData {
   extent(axis: Axis): number {
     if (axis === "time") return this.info.end_ms - this.info.start_ms;
     return this.distD.length > 0 ? this.distD[this.distD.length - 1] : 0;
+  }
+
+  /** The length of the whole lap in metres, where the lap may have ended or begun in the pits. */
+  length(frame: LapData | null): number {
+    if (this.aligned) return this.aligned.to.length;
+    const whole = this.info.kind === "flying" || !frame ? this : frame;
+    return whole.extent("distance");
   }
 
   xOfT(t: number, axis: Axis): number {
@@ -226,10 +258,12 @@ export class LapData {
   }
 
   /** The lap as the corner table reads it, or null until distance and speed are here. */
-  line(speed: string): LapLine | null {
+  line(speed: string, frame: LapData | null): LapLine | null {
     if (!this.ready("distance") || !this.raw.has(speed)) return null;
     return {
-      extent: this.extent("distance"),
+      extent: this.length(frame),
+      from: this.aligned ? this.found : 0,
+      to: this.extent("distance"),
       timeAt: (metres) => this.tOfX(metres, "distance"),
       speedAt: (ms) => this.valueAtT(speed, ms),
       slowest: (from, to) => this.lowest(speed, from, to),

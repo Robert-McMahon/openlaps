@@ -190,7 +190,7 @@ async function fetchWorkbook(id: string): Promise<Workbook | null> {
 
 function describeLap(lap: LapInfo): string {
   const time = lap.time_s === null ? "–" : formatLapTime(lap.time_s * 1000, 2);
-  const kind = lap.kind && lap.kind !== "flying" ? ` · ${lap.kind} lap` : "";
+  const kind = !lap.kind || lap.kind === "flying" ? "" : lap.kind === "stop" ? " · stop + out lap" : ` · ${lap.kind} lap`;
   return `${lap.lap} · ${time}${lap.driver ? ` · ${lap.driver}` : ""}${kind}`;
 }
 
@@ -430,6 +430,31 @@ async function main(): Promise<void> {
     return best;
   };
 
+  // For each track, a whole lap that says where it goes. Any clean one does.
+  const wholeLaps = new Map<string, { session: string; lap: LapInfo }>();
+  let framesAsked = { track: "", at: -Infinity };
+  let frameTurn = 0;
+  const showFrame = async (session: SessionInfo | null, laps: LapInfo[]) => {
+    const turn = ++frameTurn;
+    const track = session?.track ?? "";
+    let frame = wholeLaps.get(track) ?? null;
+    if (session && track && !frame) {
+      const own = fastestClean(laps);
+      if (own) frame = { session: session.id, lap: own };
+      else if (framesAsked.track !== track || performance.now() - framesAsked.at > LAPS_FRESH_MS) {
+        framesAsked = { track, at: performance.now() };
+        for (const other of sessions.filter((s) => s.track === track && s.id !== session.id)) {
+          const lap = fastestClean(await lapsOf(other.id));
+          if (lap) frame = { session: other.id, lap };
+          if (frame) break;
+        }
+      }
+      if (frame) wholeLaps.set(track, frame);
+    }
+    if (turn !== frameTurn) return;
+    store.setFrame(frame?.session ?? "", frame?.lap ?? null);
+  };
+
   const applyLapChoice = async () => {
     const turn = ++applying;
     // The view changes kind at once; the laps follow when their list is here.
@@ -455,6 +480,7 @@ async function main(): Promise<void> {
     else if (lapChoice.ref !== null) reference = laps.find((l) => l.lap === lapChoice.ref) ?? null;
     if (reference && lap && reference.lap === lap.lap) reference = null;
     store.showLaps(lapChoice.session, lap, reference, lapChoice.axis);
+    void showFrame(sessions.find((s) => s.id === lapChoice.session) ?? null, laps);
     controlsStale = true;
   };
 
@@ -1068,7 +1094,10 @@ async function main(): Promise<void> {
     }
     const found = referenceLap(laps, liveReference, Number.isNaN(start) ? store.clock() : start);
     store.setLiveReference(session.id, found);
-    store.liveNumber = lapNumberFrom(laps, start);
+    const number = lapNumberFrom(laps, start);
+    // The in lap was counted at the pit entry.
+    store.liveNumber = number !== null && store.live.phase === "out" ? number + 1 : number;
+    void showFrame(session, laps);
     store.referenceNote =
       liveReference === null || found || laps.length === 0
         ? ""

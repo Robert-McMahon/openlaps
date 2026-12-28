@@ -20,10 +20,11 @@ import { CornersPanel, cornerPanels } from "./corners";
 import { Feed } from "./feed";
 import { GgPanel, ggPanels } from "./gg";
 import { MapPanel, mapPanels } from "./map";
+import { dropFrom } from "./popup";
 import { ReadoutsPanel, readoutPanels } from "./readouts";
 import type { Section } from "./sections";
 import { alertsStrip } from "./alerts";
-import { Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
+import { HISTORY_UNAVAILABLE, Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
 
 // Which workbook this browser opened last.
@@ -943,45 +944,76 @@ async function main(): Promise<void> {
 
   const dot = el("span", { className: "dot" });
   const statusText = el("span");
-  const perfText = el("span");
+  const statusButton = el(
+    "button",
+    { className: "status-button", title: "Show data rate and drawing figures" },
+    dot,
+    statusText,
+  );
+  const figure = (label: string) => {
+    const value = el("dd");
+    return { value, nodes: [el("dt", {}, label), value] };
+  };
+  const rateFigure = figure("Samples");
+  const drawFigure = figure("Drawing");
+  const fpsFigure = figure("Frame rate");
+  const historyFigure = figure("History");
+  const statusFull = el("div", { className: "status-full" });
+  dropFrom(
+    statusButton,
+    el(
+      "div",
+      { className: "status-details" },
+      statusFull,
+      el("dl", {}, ...[rateFigure, drawFigure, fpsFigure, historyFigure].flatMap((f) => f.nodes)),
+    ),
+  );
 
   document.getElementById("sheets")!.append(
     el("div", { className: "title" }, "Workbench ", el("span", {}, info.vehicle)),
     workbookBar,
-    tabs,
     el(
       "div",
-      { className: "status" },
-      alertsStrip(info.alerts_url.replace("{host}", location.hostname)),
-      el("span", {}, dot, statusText),
-      perfText,
+      { className: "tabs-and-status" },
+      tabs,
+      el(
+        "div",
+        { className: "status" },
+        el("div", { className: "status-slot" }, statusButton),
+        alertsStrip(info.alerts_url.replace("{host}", location.hostname)),
+      ),
     ),
   );
+  const panelsButton = el("button", { textContent: "Panels ▾", title: "Add a panel, or reset the layout" });
+  const panelsMenu = el("div", { className: "menu" });
+  const menuItem = (textContent: string, run: () => void, title = "") =>
+    el("button", {
+      textContent,
+      title,
+      onclick: () => {
+        panelsMenu.hidePopover();
+        run();
+      },
+    });
+  panelsMenu.append(
+    el("div", { className: "menu-heading" }, "Add a panel"),
+    menuItem("Traces", () => addTraces([])),
+    menuItem("Readouts", addReadouts),
+    menuItem("Track map", addMap),
+    menuItem("g-g", addGg, "Cornering g against braking and acceleration"),
+    menuItem("Corners", addCorners, "Each section of the lap against the reference lap"),
+    menuItem("Camera", () => addSingleton("camera", "Car camera")),
+    menuItem("Session control", () => addSingleton("session", "Session control")),
+    el("hr"),
+    menuItem("Reset layout", () => buildSheet(activeSheet()), "Put this worksheet's panels back as they started"),
+  );
+  dropFrom(panelsButton, panelsMenu);
   document.getElementById("toolbar")!.append(
     el("div", { className: "group segmented" }, ...kindButtons.map(([, b]) => b)),
     ...liveGroups,
     ...rangeGroups,
     ...lapGroups,
-    el(
-      "div",
-      { className: "group panels" },
-      el("button", { textContent: "+ Traces", onclick: () => addTraces([]) }),
-      el("button", { textContent: "+ Readouts", onclick: () => addReadouts() }),
-      el("button", { textContent: "+ Track map", onclick: () => addMap() }),
-      el("button", { textContent: "+ g-g", title: "Cornering g against braking and acceleration", onclick: () => addGg() }),
-      el("button", {
-        textContent: "+ Corners",
-        title: "Each section of the lap against the reference lap",
-        onclick: () => addCorners(),
-      }),
-      el("button", { textContent: "+ Camera", onclick: () => addSingleton("camera", "Car camera") }),
-      el("button", { textContent: "+ Session control", onclick: () => addSingleton("session", "Session control") }),
-      el("button", {
-        textContent: "Reset layout",
-        title: "Put this worksheet's panels back as they started",
-        onclick: () => buildSheet(activeSheet()),
-      }),
-    ),
+    el("div", { className: "group panels" }, panelsButton),
   );
 
   await refreshList();
@@ -1073,12 +1105,17 @@ async function main(): Promise<void> {
       text = "Live: no data arriving";
       ok = false;
     }
+    if (store.historyNote === HISTORY_UNAVAILABLE) {
+      ok = false;
+      if (performance.now() >= noticeUntil) text += " · history unavailable";
+    }
     dot.classList.toggle("ok", ok);
     statusText.textContent = text;
-    perfText.textContent =
-      (store.kind === "live" ? `${Math.round(rate).toLocaleString()} samples/s · ` : "") +
-      `draw ${drawMs.toFixed(1)} ms · ${Math.round(fps)} fps` +
-      (store.historyNote ? ` · ${store.historyNote}` : "");
+    statusFull.textContent = text;
+    rateFigure.value.textContent = store.kind === "live" ? `${Math.round(rate).toLocaleString()} per second` : "–";
+    drawFigure.value.textContent = `${drawMs.toFixed(1)} ms per frame`;
+    fpsFigure.value.textContent = `${Math.round(fps)} per second`;
+    historyFigure.value.textContent = store.historyNote || "–";
   };
   setInterval(refresh, 1000);
   // Controls answer a click at once, not at the next second.

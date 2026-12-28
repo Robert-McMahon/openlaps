@@ -75,6 +75,8 @@ const LAP_FETCH_CHANNELS = 24;
 
 const TAIL_START_CAPACITY = 4096;
 const TAIL_MAX = 240_000;
+/** The history note while the database does not answer. */
+export const HISTORY_UNAVAILABLE = "history unavailable";
 const EMPTY = new Float64Array(0);
 
 /** How long a value is held when nothing newer arrives, in ms. */
@@ -859,7 +861,7 @@ export class Store {
       this.fetched = { key, from, to, span, at: performance.now(), follow, count: this.followFetches };
       this.historyNote = `${body.source}${bucket ? ` ${formatBucket(bucket)}` : ""}`;
     } catch (error) {
-      this.historyNote = "history unavailable";
+      this.historyNote = HISTORY_UNAVAILABLE;
       // Do not hammer a database that is down.
       this.lastFetchStart = performance.now() + 3_000;
       console.warn(error);
@@ -892,7 +894,7 @@ export class Store {
       const bucket: number = body.bucket_ms;
       if (lap === this.laps[0]) this.historyNote = bucket ? `lap in ${formatBucket(bucket)} buckets` : "every sample";
     } catch (error) {
-      this.historyNote = "history unavailable";
+      this.historyNote = HISTORY_UNAVAILABLE;
       console.warn(error);
       // Ask again, but not on every frame.
       setTimeout(() => {

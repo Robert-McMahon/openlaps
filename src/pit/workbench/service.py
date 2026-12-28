@@ -328,6 +328,8 @@ class Workbench:
         assert registry is not None
         display = self.settings.display
         listed: list[dict[str, object]] = []
+        if any(channel.name == history.LAP_EVENT_CHANNEL for channel in registry.channels):
+            listed.append({"name": history.IN_PIT_CHANNEL, "units": "", "held": True})
         for channel in sorted(registry.channels, key=lambda channel: channel.name):
             if channel.name in history.PIT_CHANNELS:
                 continue
@@ -346,6 +348,7 @@ class Workbench:
             if channel.name in display.lap_times:
                 entry["format"] = "lap_time"
             listed.append(entry)
+        listed.sort(key=lambda entry: str(entry["name"]))
         # What the pit works out. One value an evaluation, so each stands
         # until the next.
         listed.extend(
@@ -489,7 +492,8 @@ class Workbench:
         except (KeyError, IndexError, ValueError) as exc:
             return _json({"error": f"bad request: {exc}"}, HTTPStatus.BAD_REQUEST)
         assert self.pool is not None
-        sent = [c for c in channels if c not in history.PIT_CHANNELS]
+        apart = {*history.PIT_CHANNELS, history.IN_PIT_CHANNEL}
+        sent = [c for c in channels if c not in apart]
         worked_out = [c for c in channels if c in history.PIT_CHANNELS]
         try:
             async with self.pool.connection(timeout=3.0) as conn:
@@ -507,6 +511,11 @@ class Workbench:
                     for sql in (history.PIT_SQL, history.PIT_CARRY_IN_SQL):
                         cursor = await conn.execute(sql, bound)
                         rows = await cursor.fetchall() + rows
+                if history.IN_PIT_CHANNEL in channels:
+                    bound = history.pit_parameters(self.settings.vehicle, [], from_ms, to_ms)
+                    for sql in (history.IN_PIT_SQL, history.IN_PIT_CARRY_IN_SQL):
+                        cursor = await conn.execute(sql, bound)
+                        rows = history.in_pit_rows(await cursor.fetchall()) + rows
                 held = [c for c in sent if c in self.settings.display.held]
                 if held:
                     cursor = await conn.execute(
@@ -817,13 +826,33 @@ class _Session:
                 if worked_out
                 else []
             )
+            pits = history.IN_PIT_CHANNEL in wanted
             async with workbench.pool.connection(timeout=5.0) as conn:
+                if pits:
+                    cursor = await conn.execute(
+                        history.IN_PIT_SQL,
+                        history.pit_parameters(vehicle, [], position, position + slice_ms),
+                    )
+                    events = history.in_pit_rows(await cursor.fetchall())
+                    pit_rows = [*pit_rows, *(row[:3] for row in events)]
                 cursor = await conn.execute(
                     _REPLAY_SQL, (vehicle, names, _utc(position), _utc(position + slice_ms))
                 )
                 rows = await cursor.fetchall()
                 if not rows:
                     following = await _next_sample_ms(conn, vehicle, names, position + slice_ms)
+                    if pits:
+                        cursor = await conn.execute(
+                            history.IN_PIT_NEXT_SQL,
+                            history.pit_parameters(
+                                vehicle, [], position + slice_ms, position + slice_ms
+                            ),
+                        )
+                        event = await cursor.fetchone()
+                        following = min(
+                            (t for t in (following, event and event[0]) if t is not None),
+                            default=None,
+                        )
                     if worked_out:
                         # A session can end long after the car's last sample.
                         cursor = await conn.execute(

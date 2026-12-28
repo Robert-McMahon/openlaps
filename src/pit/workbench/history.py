@@ -12,6 +12,7 @@ spike narrower than a bucket still reaches the screen.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -196,6 +197,55 @@ SELECT (extract(epoch FROM min(s.time)) * 1000)::float8
 {_PIT_FROM}
   AND s.time >= %(start)s
 """
+
+
+# Whether the car is in the pits: 1 from the pit entry line to the exit line,
+# otherwise 0. The car says so in every lap event, which is text and so is not
+# itself a channel the page can show. The text is read here and not cast in
+# SQL, where the planner may apply a cast to another channel's text.
+LAP_EVENT_CHANNEL = "lap.event"
+IN_PIT_CHANNEL = "lap.in_pit"
+IN_PIT_SQL = """
+SELECT (extract(epoch FROM time) * 1000)::float8, value_text
+FROM v_samples_named
+WHERE vehicle_id = %(vehicle)s AND channel = 'lap.event'
+  AND time >= %(start)s AND time < %(stop)s
+  AND value_text IS NOT NULL
+ORDER BY time
+"""
+IN_PIT_CARRY_IN_SQL = """
+SELECT (extract(epoch FROM time) * 1000)::float8, value_text
+FROM v_samples_named
+WHERE vehicle_id = %(vehicle)s AND channel = 'lap.event'
+  AND time >= %(earliest)s AND time < %(start)s
+  AND value_text IS NOT NULL
+ORDER BY time DESC
+LIMIT 1
+"""
+IN_PIT_NEXT_SQL = """
+SELECT (extract(epoch FROM time) * 1000)::float8
+FROM v_samples_named
+WHERE vehicle_id = %(vehicle)s AND channel = 'lap.event'
+  AND time >= %(start)s
+  AND value_text IS NOT NULL
+ORDER BY time
+LIMIT 1
+"""
+
+
+def in_pit(event: str) -> float | None:
+    """`IN_PIT_CHANNEL`'s value in one lap event, or None when it does not say."""
+    try:
+        status = json.loads(event).get("pit_status")
+    except (ValueError, AttributeError):
+        return None
+    return {"pit": 1.0, "track": 0.0}.get(status) if isinstance(status, str) else None
+
+
+def in_pit_rows(rows: list[tuple]) -> list[tuple]:
+    """Lap events as history rows: channel, time, average, minimum, maximum."""
+    values = ((t_ms, in_pit(event)) for t_ms, event in rows)
+    return [(IN_PIT_CHANNEL, t_ms, v, v, v) for t_ms, v in values if v is not None]
 
 
 def pit_parameters(

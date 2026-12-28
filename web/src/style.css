@@ -383,6 +383,35 @@ select {
   color: var(--text);
 }
 
+/* Whether a panel draws the reference lap; shown only on a lap. */
+.reference-tick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.reference-tick[hidden] {
+  display: none;
+}
+
+.reference-tick input {
+  margin: 0;
+  accent-color: #e76624;
+}
+
+.readouts .reference-tick {
+  align-self: center;
+  margin-left: 0;
+}
+
+.readout-reference {
+  color: #f3a57c;
+  font-variant-numeric: tabular-nums;
+}
+
 .picker {
   position: fixed;
   z-index: 1000;
@@ -490,6 +519,12 @@ select {
   min-height: 28px;
   padding: 6px 10px 0;
   color: var(--text-secondary);
+}
+
+.map-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
 }
 
 .map-key {

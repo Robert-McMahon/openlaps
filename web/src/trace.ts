@@ -5,6 +5,7 @@
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { openPicker } from "./picker";
+import { ReferenceTick } from "./reference";
 import { DELTA_CHANNEL, type Series, type Store } from "./store";
 
 // Categorical slots in fixed order, stepped for the dark surface.
@@ -12,12 +13,15 @@ export const SLOTS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0
 const GRID = "#2c2c2c";
 const AXIS_TEXT = "#9c9c9c";
 const CURSOR = "#bdbdbd";
+const CAR_LINE = "#555555";
 const GUTTER = 54;
 const AXIS_HEIGHT = 20;
 // A second row under the axis, for the names of the track's sections.
 const SECTION_ROW = 15;
 const CORNER_SHADE = "rgba(255, 255, 255, 0.045)";
 const LANE_GAP = 8;
+// The lap before the one being driven, until it is driven over.
+const PREVIOUS_STRENGTH = 0.35;
 // In a lap view colour says which lap, not which channel: the lap is blue
 // and the reference lap orange in every panel. Channels that share a lane
 // take the next shade of each.
@@ -46,6 +50,7 @@ export class TracePanel implements IContentRenderer {
   private visible = true;
   private drag: { x: number; moved: boolean } | null = null;
   private lastLegend = 0;
+  private readonly reference: ReferenceTick;
 
   constructor(private readonly store: Store) {
     this.element = document.createElement("div");
@@ -64,7 +69,10 @@ export class TracePanel implements IContentRenderer {
         SLOTS.length,
         (name) => this.addChannel(name),
       );
-    this.legend.append(add);
+    this.reference = new ReferenceTick(store, document, true, (on) =>
+      this.params?.api.updateParameters({ reference: on }),
+    );
+    this.legend.append(add, this.reference.element);
     this.canvas = document.createElement("canvas");
     this.element.append(this.legend, this.canvas);
     this.bindPointer();
@@ -72,6 +80,7 @@ export class TracePanel implements IContentRenderer {
 
   init(params: GroupPanelPartInitParameters): void {
     this.params = params;
+    this.reference.set(params.params?.reference !== false);
     const channels = (params.params?.channels as string[] | undefined) ?? [];
     for (const name of channels) this.addChannel(name, false);
     tracePanels.add(this);
@@ -117,7 +126,7 @@ export class TracePanel implements IContentRenderer {
     remove.title = `Remove ${name}`;
     remove.onclick = () => this.removeChannel(name);
     chip.append(swatch, label, value, remove);
-    this.legend.insertBefore(chip, this.legend.lastElementChild);
+    this.legend.insertBefore(chip, this.legend.querySelector(".chip-add"));
     this.entries.push({ name, slot, series: this.store.acquire(name), chip, swatch, value });
     if (persist) this.persist();
   }
@@ -170,8 +179,8 @@ export class TracePanel implements IContentRenderer {
       canvas.releasePointerCapture(event.pointerId);
     });
     canvas.addEventListener("dblclick", () => {
-      if (this.store.kind === "live") this.store.follow = true;
-      else if (this.store.kind === "lap") this.store.fit();
+      if (this.store.onLap) this.store.fit();
+      else if (this.store.kind === "live") this.store.follow = true;
     });
     canvas.addEventListener(
       "wheel",
@@ -206,7 +215,10 @@ export class TracePanel implements IContentRenderer {
     const end = store.viewEnd();
     const span = store.span;
     const start = end - span;
-    const lapView = store.kind === "lap";
+    const lapView = store.onLap;
+    const withReference = this.reference.on;
+    // The car's place on the lap it is driving.
+    const carX = store.onLiveLap ? store.live.x : NaN;
     // A lap has an end of its own: nothing is held on towards "now".
     const clock = lapView ? -Infinity : store.clock();
     const main = (entry: Entry) => (lapView ? store.lapSeries(entry.name, 0) : entry.series);
@@ -278,7 +290,8 @@ export class TracePanel implements IContentRenderer {
       };
       for (const entry of entries) {
         main(entry)?.forRange(start, end, widen);
-        if (lapView) store.lapSeries(entry.name, 1)?.forRange(start, end, widen);
+        if (withReference) store.lapSeries(entry.name, 1)?.forRange(start, end, widen);
+        if (store.onLiveLap) store.lapSeries(entry.name, 2)?.forRange(Math.max(start, carX || 0), end, widen);
       }
       const scale = niceScale(lo, hi, laneH);
       const yOf = (v: number) => top + laneH - ((v - scale.min) / (scale.max - scale.min)) * laneH;
@@ -309,7 +322,23 @@ export class TracePanel implements IContentRenderer {
       const thickness = Math.max(Math.round(1.5 * dpr), 1);
       const xDevice = (t: number) => Math.round(xOf(t) * dpr);
       const yDevice = (v: number) => Math.round(yOf(v) * dpr - thickness / 2);
-      if (lapView) {
+      if (store.onLiveLap && !store.previousIsReference(withReference)) {
+        // The lap before, ahead of the car only.
+        const from = Math.max(start, carX || 0);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(xDevice(from), 0, canvas.width - xDevice(from), canvas.height);
+        ctx.clip();
+        ctx.globalAlpha = PREVIOUS_STRENGTH;
+        for (const [index, entry] of entries.entries()) {
+          const previous = store.lapSeries(entry.name, 2);
+          if (!previous) continue;
+          ctx.fillStyle = LAP_SHADES[index % LAP_SHADES.length];
+          fillSeries(ctx, previous, from, end, clock, xDevice, yDevice, thickness);
+        }
+        ctx.restore();
+      }
+      if (withReference) {
         // The reference lap first, so the lap is drawn over it.
         for (const [index, entry] of entries.entries()) {
           const reference = store.lapSeries(entry.name, 1);
@@ -330,6 +359,29 @@ export class TracePanel implements IContentRenderer {
         fillSeries(ctx, series, start, end, clock, xDevice, yDevice, thickness);
       }
       ctx.restore();
+    }
+
+    if (store.onLiveLap) {
+      if (carX >= start && carX <= end) {
+        const x = Math.round(xOf(carX)) + 0.5;
+        ctx.strokeStyle = CAR_LINE;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, plotH);
+        ctx.stroke();
+      }
+      const note = store.liveNote();
+      if (note) {
+        ctx.font = "600 12px system-ui, sans-serif";
+        const w = ctx.measureText(note).width + 16;
+        ctx.fillStyle = "#3a3a3a";
+        ctx.fillRect(width - w - 6, 6, w, 22);
+        ctx.fillStyle = "#efefef";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(note, width - w / 2 - 6, 17);
+        ctx.font = "11px system-ui, sans-serif";
+      }
     }
 
     // The shared crosshair, and a time readout where it meets the axis.
@@ -361,16 +413,16 @@ export class TracePanel implements IContentRenderer {
     const now = performance.now();
     if (now - this.lastLegend > 80) {
       this.lastLegend = now;
-      const at = cursor ?? (lapView ? NaN : Math.min(end, clock));
+      const at = cursor ?? (lapView ? carX : Math.min(end, clock));
       for (const entry of this.entries) {
-        const v = main(entry)?.valueAt(at) ?? NaN;
+        const v = lapView ? store.lapValue(entry.name, 0, at) : entry.series.valueAt(at);
         let text = Number.isNaN(v) ? "–" : `${formatValue(v)} ${entry.series.units}`;
         if (entry.name === DELTA_CHANNEL) {
           // Signed, so a gain and a loss cannot be mistaken for each other.
           if (!Number.isNaN(v)) text = `${v > 0 ? "+" : ""}${v.toFixed(3)} s`;
-        } else if (lapView && store.laps[1]) {
+        } else if (withReference && store.lapShape(1)) {
           // The reference lap's value at the same place, after the lap's own.
-          const r = store.lapSeries(entry.name, 1)?.valueAt(at) ?? NaN;
+          const r = store.lapValue(entry.name, 1, at);
           text += ` · ref ${Number.isNaN(r) ? "–" : formatValue(r)}`;
         }
         if (entry.value.textContent !== text) entry.value.textContent = text;

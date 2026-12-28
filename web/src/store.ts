@@ -1,7 +1,8 @@
 // The page's data: per-channel samples, the shared view and the clock.
 //
 // A worksheet shows one of three kinds of view. "live" follows the car (or a
-// replay) on a time axis. "range" is a fixed stretch of time. "lap" is one
+// replay) on a time axis, or lap by lap on an axis of distance with a
+// reference lap (`onLiveLap`). "range" is a fixed stretch of time. "lap" is one
 // lap, with an optional reference lap, on an axis of distance or of time
 // into the lap. Every panel reads the same view and the same crosshair.
 //
@@ -12,8 +13,12 @@
 
 import { ratio, type Points, type Ratio } from "./calc";
 import type { Limits } from "./limits";
-import { pieces, type LapLine, type Section } from "./sections";
-import { toValues } from "./values";
+import { DELTA_CHANNEL, DISTANCE_CHANNEL, LapData, LAT_CHANNEL, LON_CHANNEL, type Axis, type LapInfo } from "./lapdata";
+import { LIVE_LAP_CHANNELS, LiveLap, type Missing } from "./livelap";
+import { pieces, type Section } from "./sections";
+import { Series, toColumns } from "./series";
+
+export { DELTA_CHANNEL, DISTANCE_CHANNEL, LapData, LAT_CHANNEL, LON_CHANNEL, Series, type Axis, type LapInfo };
 
 export interface ChannelInfo {
   name: string;
@@ -36,30 +41,7 @@ export interface Info {
   alerts_url: string;
 }
 
-export interface LapInfo {
-  lap: number;
-  start_ms: number;
-  end_ms: number;
-  time_s: number | null;
-  kind: string;
-  clean: boolean;
-  driver: string | null;
-  stint: number | null;
-}
-
 export type Kind = "live" | "range" | "lap";
-export type Axis = "distance" | "time";
-
-export const DISTANCE_CHANNEL = "timing.distance";
-export const LAT_CHANNEL = "position.lat";
-export const LON_CHANNEL = "position.lon";
-/**
- * Time gained or lost against the reference lap, in seconds: how much later
- * (positive) or earlier (negative) the lap reached each place on the track.
- * Worked out in the page from the two laps' distances; it exists only in a
- * lap view with a reference lap.
- */
-export const DELTA_CHANNEL = "lap.delta";
 export const SPEED_CHANNEL = "position.speed";
 
 /** A track section, or the part of one on either side of the start line, on the lap axis. */
@@ -73,309 +55,8 @@ const LAP_BASE_CHANNELS = [DISTANCE_CHANNEL, LAT_CHANNEL, LON_CHANNEL];
 // The history endpoint takes at most 32 channels in one request.
 const LAP_FETCH_CHANNELS = 24;
 
-const TAIL_START_CAPACITY = 4096;
-const TAIL_MAX = 240_000;
 /** The history note while the database does not answer. */
 export const HISTORY_UNAVAILABLE = "history unavailable";
-const EMPTY = new Float64Array(0);
-
-/** How long a value is held when nothing newer arrives, in ms. */
-export const HOLD_MS = 30_000;
-
-export class Series {
-  histT = EMPTY;
-  histAvg = EMPTY;
-  histMin = EMPTY;
-  histMax = EMPTY;
-  bucketMs = 0;
-  tailT = new Float64Array(TAIL_START_CAPACITY);
-  tailV = new Float64Array(TAIL_START_CAPACITY);
-  tailN = 0;
-  /** How long a value stands when nothing newer arrives, in ms. */
-  holdMs = HOLD_MS;
-
-  constructor(
-    readonly name: string,
-    readonly units: string,
-  ) {}
-
-  append(t: number, v: number): void {
-    if (this.tailN === this.tailT.length) {
-      if (this.tailN >= TAIL_MAX) {
-        // Drop the oldest quarter; history covers it on the next fetch.
-        const drop = TAIL_MAX >> 2;
-        this.tailT.copyWithin(0, drop, this.tailN);
-        this.tailV.copyWithin(0, drop, this.tailN);
-        this.tailN -= drop;
-      } else {
-        const size = Math.min(this.tailT.length * 2, TAIL_MAX);
-        const t2 = new Float64Array(size);
-        const v2 = new Float64Array(size);
-        t2.set(this.tailT);
-        v2.set(this.tailV);
-        this.tailT = t2;
-        this.tailV = v2;
-      }
-    }
-    this.tailT[this.tailN] = t;
-    this.tailV[this.tailN] = v;
-    this.tailN++;
-  }
-
-  trimTailBefore(t: number): void {
-    const cut = lowerBound(this.tailT, this.tailN, t);
-    if (cut > 0) {
-      this.tailT.copyWithin(0, cut, this.tailN);
-      this.tailV.copyWithin(0, cut, this.tailN);
-      this.tailN -= cut;
-    }
-  }
-
-  clear(): void {
-    this.histT = this.histAvg = this.histMin = this.histMax = EMPTY;
-    this.bucketMs = 0;
-    this.tailN = 0;
-  }
-
-  /** History points count only up to where the tail takes over. */
-  histEnd(): number {
-    const tailStart = this.tailN > 0 ? this.tailT[0] : Infinity;
-    return lowerBound(this.histT, this.histT.length, tailStart);
-  }
-
-  /** Visit points in time order from the last one at or before `from` up to `to`. */
-  forRange(from: number, to: number, visit: (t: number, lo: number, hi: number, v: number) => void): void {
-    const hEnd = this.histEnd();
-    let i = lowerBound(this.histT, hEnd, from);
-    let j = lowerBound(this.tailT, this.tailN, from);
-    // One carry-in point: the newest before `from`, from whichever holds it.
-    // While a chart follows the car, history can end well before `from`;
-    // its last point is then not the one in force there.
-    if (j > 0 && (i === 0 || this.histT[i - 1] < this.tailT[j - 1])) j--;
-    else if (i > 0) i--;
-    for (; i < hEnd && this.histT[i] <= to; i++) {
-      visit(this.histT[i], this.histMin[i], this.histMax[i], this.histAvg[i]);
-    }
-    for (; j < this.tailN && this.tailT[j] <= to; j++) {
-      const v = this.tailV[j];
-      visit(this.tailT[j], v, v, v);
-    }
-  }
-
-  /** The value in force at `t`, or NaN when nothing recent enough exists. */
-  valueAt(t: number): number {
-    let at = NaN;
-    let value = NaN;
-    const j = upperBound(this.tailT, this.tailN, t) - 1;
-    if (j >= 0) {
-      at = this.tailT[j];
-      value = this.tailV[j];
-    } else {
-      const i = upperBound(this.histT, this.histEnd(), t) - 1;
-      if (i >= 0) {
-        at = this.histT[i];
-        value = this.histAvg[i];
-      }
-    }
-    return t - at <= Math.max(this.holdMs, 3 * this.bucketMs) ? value : NaN;
-  }
-}
-
-interface Columns {
-  t: Float64Array<ArrayBuffer>;
-  avg: Float64Array<ArrayBuffer>;
-  min: Float64Array<ArrayBuffer>;
-  max: Float64Array<ArrayBuffer>;
-}
-
-interface Body {
-  t: number[];
-  avg: (number | null)[];
-  min?: (number | null)[];
-  max?: (number | null)[];
-}
-
-function toColumns(body: Body, n = body.t.length): Columns {
-  const avg = toValues(body.avg.slice(0, n));
-  return {
-    t: Float64Array.from(body.t.slice(0, n)),
-    avg,
-    // Raw samples come without a spread: the minimum and maximum are the value.
-    min: body.min ? toValues(body.min.slice(0, n)) : avg,
-    max: body.max ? toValues(body.max.slice(0, n)) : avg,
-  };
-}
-
-/**
- * One lap's samples, and their place on a lap axis.
- *
- * Samples are held against capture time, as fetched. A channel is put on the
- * axis on demand: time into the lap is a subtraction, distance is read off
- * the lap's own `timing.distance` at each sample's time. Changing the axis
- * therefore fetches nothing.
- */
-export class LapData {
-  readonly raw = new Map<string, Columns>();
-  readonly pending = new Set<string>();
-  private readonly mapped = new Map<string, Series>();
-  private distT = EMPTY;
-  private distD = EMPTY;
-  /** Counts arrivals of the lap's distance, so what is built on it can tell. */
-  distVersion = 0;
-
-  constructor(
-    readonly session: string,
-    readonly info: LapInfo,
-  ) {}
-
-  setColumns(name: string, columns: Columns): void {
-    this.raw.set(name, columns);
-    this.pending.delete(name);
-    if (name !== DISTANCE_CHANNEL) return;
-    // The first samples can still carry the previous lap's distance: start
-    // at the reset. After that, distance never runs backwards.
-    const n = columns.t.length;
-    let first = 0;
-    for (let i = 1; i < Math.min(n, 50); i++) if (columns.avg[i] < columns.avg[first]) first = i;
-    this.distT = columns.t.slice(first);
-    this.distD = columns.avg.slice(first);
-    for (let i = 1; i < this.distD.length; i++) {
-      if (this.distD[i] < this.distD[i - 1]) this.distD[i] = this.distD[i - 1];
-    }
-    this.mapped.clear();
-    this.distVersion++;
-  }
-
-  /**
-   * This lap's time against `reference` at each place both laps reached, on
-   * the given axis of this lap.
-   */
-  delta(reference: LapData, axis: Axis): Series | null {
-    if (!this.ready("distance") || !reference.ready("distance")) return null;
-    const shared = Math.min(this.extent("distance"), reference.extent("distance"));
-    const n = upperBound(this.distD, this.distD.length, shared);
-    const x = new Float64Array(n);
-    const v = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      const elapsed = this.distT[i] - this.info.start_ms;
-      const theirs = reference.tOfX(this.distD[i], "distance") - reference.info.start_ms;
-      x[i] = axis === "distance" ? this.distD[i] : elapsed;
-      v[i] = (elapsed - theirs) / 1000;
-    }
-    const s = new Series(DELTA_CHANNEL, "s");
-    s.histT = x;
-    s.histAvg = s.histMin = s.histMax = v;
-    return s;
-  }
-
-  /** Whether the lap can be drawn on this axis yet. */
-  ready(axis: Axis): boolean {
-    return axis === "time" || this.distT.length > 1;
-  }
-
-  /** The length of the lap on this axis: metres, or milliseconds. */
-  extent(axis: Axis): number {
-    if (axis === "time") return this.info.end_ms - this.info.start_ms;
-    return this.distD.length > 0 ? this.distD[this.distD.length - 1] : 0;
-  }
-
-  xOfT(t: number, axis: Axis): number {
-    if (axis === "time") return t - this.info.start_ms;
-    const n = this.distT.length;
-    if (n === 0) return NaN;
-    const i = upperBound(this.distT, n, t);
-    if (i === 0) return this.distD[0];
-    if (i === n) return this.distD[n - 1];
-    const t0 = this.distT[i - 1];
-    const fraction = (t - t0) / (this.distT[i] - t0);
-    return this.distD[i - 1] + fraction * (this.distD[i] - this.distD[i - 1]);
-  }
-
-  tOfX(x: number, axis: Axis): number {
-    if (axis === "time") return x + this.info.start_ms;
-    const n = this.distD.length;
-    if (n === 0) return NaN;
-    const i = lowerBound(this.distD, n, x);
-    if (i === 0) return this.distT[0];
-    if (i === n) return this.distT[n - 1];
-    const d0 = this.distD[i - 1];
-    const step = this.distD[i] - d0;
-    return this.distT[i - 1] + (step > 0 ? (x - d0) / step : 0) * (this.distT[i] - this.distT[i - 1]);
-  }
-
-  /** A channel on the axis, or null until its samples and the axis are here. */
-  series(name: string, axis: Axis, units: string): Series | null {
-    const key = `${axis}|${name}`;
-    let s = this.mapped.get(key);
-    if (s) return s;
-    const columns = this.raw.get(name);
-    if (!columns || !this.ready(axis)) return null;
-    s = new Series(name, units);
-    const x = new Float64Array(columns.t.length);
-    for (let i = 0; i < x.length; i++) x[i] = this.xOfT(columns.t[i], axis);
-    s.histT = x;
-    s.histAvg = columns.avg;
-    s.histMin = columns.min;
-    s.histMax = columns.max;
-    this.mapped.set(key, s);
-    return s;
-  }
-
-  /** The value in force at capture time `t`, straight from the samples. */
-  valueAtT(name: string, t: number): number {
-    const columns = this.raw.get(name);
-    if (!columns) return NaN;
-    const i = upperBound(columns.t, columns.t.length, t) - 1;
-    return i >= 0 ? columns.avg[i] : NaN;
-  }
-
-  /** The lowest value between two capture times, or NaN when there is none. */
-  lowest(name: string, from: number, to: number): number {
-    const columns = this.raw.get(name);
-    if (!columns) return NaN;
-    let low = Infinity;
-    // From the sample in force at `from`, so a short stretch is never empty.
-    for (let i = Math.max(upperBound(columns.t, columns.t.length, from) - 1, 0); i < columns.t.length; i++) {
-      if (columns.t[i] > to) break;
-      if (columns.min[i] < low) low = columns.min[i];
-    }
-    return Number.isFinite(low) ? low : NaN;
-  }
-
-  /** The lap as the corner table reads it, or null until distance and speed are here. */
-  line(speed: string): LapLine | null {
-    if (!this.ready("distance") || !this.raw.has(speed)) return null;
-    return {
-      extent: this.extent("distance"),
-      timeAt: (metres) => this.tOfX(metres, "distance"),
-      speedAt: (ms) => this.valueAtT(speed, ms),
-      slowest: (from, to) => this.lowest(speed, from, to),
-    };
-  }
-}
-
-function lowerBound(a: Float64Array, n: number, x: number): number {
-  let lo = 0;
-  let hi = n;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (a[mid] < x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-function upperBound(a: Float64Array, n: number, x: number): number {
-  let lo = 0;
-  let hi = n;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (a[mid] <= x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 export type Mode = "live" | "replay" | "paused";
 
 export const MIN_SPAN_MS = 2_000;
@@ -387,6 +68,25 @@ const HISTORY_MARGIN = 0.25;
 // this are left to the tail.
 const LIVE_SETTLE_MS = 3_000;
 const CALC_REFRESH_MS = 250;
+/** The stretch of history kept behind the readouts while the axis is a lap. */
+const LIVE_LAP_HISTORY_MS = 60_000;
+// The database trails a live feed; ask it for the start of a lap once it has
+// caught up with where the feed began.
+const READ_BACK_AFTER_MS = 4_000;
+const READ_BACK_AGAIN_MS = 3_000;
+/** How long a channel may be silent before it is taken to have nothing to send. */
+const SILENT_MS = 3_000;
+/** The axis before anything says how long the lap is. */
+const LEAST_EXTENT_M = 500;
+
+/** A lap as a panel that pairs channels by time reads it. */
+export interface LapShape {
+  /** Changes when anything drawn from the lap would. */
+  key: string;
+  label: string;
+  columns(name: string): { t: ArrayLike<number>; avg: ArrayLike<number> } | null;
+  xOfT(t: number): number;
+}
 
 interface Fetched {
   key: string;
@@ -420,6 +120,20 @@ export class Store {
   /** The lap shown and its reference, in a "lap" view. */
   laps: [LapData | null, LapData | null] = [null, null];
   private fitWanted = false;
+  /** What the live view is drawn against: the clock, or distance round the lap. */
+  liveAxis: Axis = "time";
+  /** The lap being driven, while the live view is by distance. */
+  readonly live = new LiveLap((name) => this.held.has(name));
+  /** Its number in the session, where the lap list says. */
+  liveNumber: number | null = null;
+  /** Why there is no reference lap, for the panels to say. */
+  referenceNote = "";
+  private liveReference: LapData | null = null;
+  /** The whole lap is in view, and stays so as its length becomes known. */
+  private wholeLap = true;
+  private timeSpan = 60_000;
+  private readingBack = false;
+  private readBackAt = 0;
   private deltaHeld: { key: string; series: Series | null } | null = null;
   /** The named sections of the track the lap shown was driven on. */
   sections: Section[] = [];
@@ -530,6 +244,15 @@ export class Store {
       s.bucketMs = over;
       s.tailN = 0;
     }
+    if (!this.onLiveLap) return;
+    for (const [name, rule] of this.ratios) {
+      if (!this.series.has(name)) continue;
+      const of = this.live.samples(rule.of);
+      const to = this.live.samples(rule.to);
+      if (!of || !to) continue;
+      const made = ratio(of, to, rule);
+      this.live.setCalculated(name, made.t, made.v);
+    }
   }
 
   /** A calculated channel for one lap, made once its channels are here. */
@@ -541,6 +264,180 @@ export class Store {
     const points = (c: { t: Float64Array; avg: Float64Array }): Points => ({ t: [...c.t], v: [...c.avg] });
     const made = ratio(points(of), points(to), rule);
     lap.setColumns(name, toColumns({ t: made.t, avg: made.v }));
+  }
+
+  // ---- the lap being driven -----------------------------------------------
+
+  /** Whether the live view is on an axis of distance round the lap. */
+  get onLiveLap(): boolean {
+    return this.kind === "live" && this.liveAxis === "distance";
+  }
+
+  /** Whether the axis is a lap's, finished or not. */
+  get onLap(): boolean {
+    return this.kind === "lap" || this.onLiveLap;
+  }
+
+  /** The window of a live view on a time axis, whatever is shown now. */
+  get liveSpan(): number {
+    return this.onLiveLap ? this.timeSpan : this.span;
+  }
+
+  setLiveAxis(axis: Axis): void {
+    if (axis === this.liveAxis) return;
+    const span = this.liveSpan;
+    this.liveAxis = axis;
+    this.cursor = null;
+    if (this.kind !== "live") return;
+    this.follow = true;
+    this.enterLive(span);
+  }
+
+  /** Set the axis up on arriving in a live view, or on changing its axis. */
+  private enterLive(span: number): void {
+    this.timeSpan = span;
+    this.followLap(this.onLiveLap);
+    if (this.onLiveLap) {
+      this.axis = "distance";
+      this.wholeLap = true;
+      this.fit();
+    } else {
+      this.span = span;
+    }
+  }
+
+  private followsLap = false;
+  /** Have the feed carry what the lap needs, while it is shown. */
+  private followLap(on: boolean): void {
+    if (on === this.followsLap) return;
+    this.followsLap = on;
+    for (const name of LIVE_LAP_CHANNELS) {
+      if (on) this.acquire(name);
+      else this.release(name);
+    }
+    this.live.clear();
+    if (!on) {
+      this.liveReference = this.shownReference = null;
+      this.live.setReference(null);
+    }
+  }
+
+  /** The lap to draw the one being driven against. It takes over once it has been read. */
+  setLiveReference(session: string, info: LapInfo | null): void {
+    const held = this.liveReference;
+    if (!info) this.liveReference = null;
+    else if (!held || held.session !== session || held.info.lap !== info.lap) {
+      this.liveReference = new LapData(session, info);
+    }
+    if (!info) {
+      this.shownReference = null;
+      this.live.setReference(null);
+    }
+  }
+
+  /** The reference lap beside the one being driven, while they can be compared. */
+  liveReferenceLap(): LapData | null {
+    return this.live.comparing ? this.shownReference : null;
+  }
+  private shownReference: LapData | null = null;
+
+  /** Called every frame in a live view by distance. */
+  private advanceLive(): void {
+    const live = this.live;
+    live.want(this.activeChannels().concat([...this.ratios.keys()].filter((name) => this.series.has(name))));
+    const reference = this.liveReference;
+    if (reference) {
+      this.fetchLacking(reference);
+      if (reference !== this.shownReference && reference.ruler()) {
+        this.shownReference = reference;
+        live.setReference(reference);
+      }
+    } else {
+      this.shownReference = null;
+    }
+    live.advance();
+    if (this.wholeLap) this.fit();
+    if (this.readingBack || performance.now() < this.readBackAt) return;
+    // Channels arrive in slices of capture time, longer ones at a higher rate.
+    const missing = live.missing(SILENT_MS * Math.max(this.rate, 1));
+    if (!missing || (this.mode === "live" && this.clock() - missing.to < READ_BACK_AFTER_MS)) return;
+    void this.readBack(missing);
+  }
+
+  private async readBack(missing: Missing): Promise<void> {
+    this.readingBack = true;
+    const epoch = this.epoch;
+    const asked = { ...missing, names: missing.names.slice(0, LAP_FETCH_CHANNELS) };
+    try {
+      const query = `channels=${encodeURIComponent(asked.names.join(","))}&from=${asked.from}&to=${asked.to}&detail=1`;
+      const response = await fetch(`/api/history?${query}`);
+      if (!response.ok) throw new Error(`history ${response.status}`);
+      const body = await response.json();
+      if (epoch !== this.epoch) return;
+      const found: Record<string, { t: ArrayLike<number>; v: ArrayLike<number> }> = {};
+      for (const name of asked.names) {
+        const columns = toColumns(body.series[name] ?? { t: [], avg: [] });
+        found[name] = { t: columns.t, v: columns.avg };
+      }
+      this.live.fill(asked, found);
+    } catch (error) {
+      this.historyNote = HISTORY_UNAVAILABLE;
+      this.readBackAt = performance.now() + READ_BACK_AGAIN_MS;
+      console.warn(error);
+    } finally {
+      this.readingBack = false;
+    }
+  }
+
+  /** Whether the lap before is the reference lap, and so is drawn already. */
+  previousIsReference(referenceDrawn: boolean): boolean {
+    const reference = referenceDrawn ? this.liveReferenceLap() : null;
+    return reference !== null && Math.abs(reference.info.end_ms - this.live.start) < 1_500;
+  }
+
+  /** What to say of the lap being driven, beside its trace. */
+  liveNote(): string {
+    const live = this.live;
+    // Until it has been read, what the car did earlier in the lap is not known.
+    if (this.readingBack && live.phase !== "pit") return "Reading the start of the lap";
+    if (live.phase === "waiting") return "Waiting for the start/finish line";
+    if (live.phase === "pit") return "In pit";
+    if (live.phase === "out") return "Out lap";
+    if (live.phase === "part") return "Part lap";
+    if (live.phase === "parked") return "Stopped";
+    return this.shownReference ? "" : this.referenceNote;
+  }
+
+  /**
+   * The lap (0) or its reference (1), for a panel that pairs channels by time.
+   * "frame" is the reference lap of a lap being driven even while the two
+   * cannot be compared, so that a map keeps its place.
+   */
+  lapShape(which: 0 | 1 | "frame"): LapShape | null {
+    if (this.onLiveLap && which === 0) {
+      const live = this.live;
+      return {
+        key: `live|${live.start}|${live.version}`,
+        label: this.liveNumber === null ? "This lap" : `Lap ${this.liveNumber}`,
+        columns: (name) => live.columns(name),
+        xOfT: (t) => live.xOfT(t),
+      };
+    }
+    const lap =
+      which === "frame" ? this.shownReference : this.onLiveLap ? this.liveReferenceLap() : this.laps[which];
+    if (!lap || !lap.ready(this.axis)) return null;
+    return {
+      key: `${lap.session}|${lap.info.lap}|${this.axis}|${lap.distVersion}`,
+      label: `${which !== 0 ? "Reference lap" : "Lap"} ${lap.info.lap}`,
+      columns: (name) => lap.raw.get(name) ?? null,
+      xOfT: (t) => lap.xOfT(t, this.axis),
+    };
+  }
+
+  /** A channel's value at a place on the lap; nothing ahead of a car still driving it. */
+  lapValue(name: string, which: 0 | 1, x: number): number {
+    if (this.onLiveLap && which === 0 && !(x <= this.live.x)) return NaN;
+    return this.lapSeries(name, which)?.valueAt(x) ?? NaN;
   }
 
   // ---- clock and view -----------------------------------------------------
@@ -570,21 +467,24 @@ export class Store {
   }
 
   viewEnd(): number {
+    if (this.onLiveLap) return this.end;
     return this.follow ? this.clock() : this.end;
   }
 
   /** The length of the lap shown, on the current axis; 0 while unknown. */
   lapExtent(): number {
+    if (this.onLiveLap) return Math.max(this.live.extent, LEAST_EXTENT_M);
     return this.laps[0]?.extent(this.axis) ?? 0;
   }
 
   zoom(factor: number, anchor: number): void {
     const end = this.viewEnd();
-    const lap = this.kind === "lap";
+    const lap = this.onLap;
+    this.wholeLap = false;
     const least = lap ? MIN_SPAN_LAP[this.axis] : MIN_SPAN_MS;
     const most = lap ? Math.max(this.lapExtent(), least) : MAX_SPAN_MS;
     const span = Math.min(Math.max(this.span * factor, least), most);
-    if (!this.follow) {
+    if (!this.follow || this.onLiveLap) {
       // Keep the place under the pointer where it is.
       const fraction = (end - anchor) / this.span;
       this.end = anchor + fraction * span;
@@ -595,7 +495,8 @@ export class Store {
 
   pan(delta: number): void {
     const end = this.viewEnd() + delta;
-    if (this.kind !== "live") {
+    if (this.kind !== "live" || this.onLiveLap) {
+      this.wholeLap = false;
       this.end = end;
       this.clampView();
       return;
@@ -612,7 +513,7 @@ export class Store {
   private clampView(): void {
     if (this.kind === "range") {
       this.end = Math.min(this.end, this.wallNow());
-    } else if (this.kind === "lap") {
+    } else if (this.onLap) {
       const extent = this.lapExtent();
       if (extent <= 0) return;
       this.span = Math.min(this.span, extent);
@@ -628,6 +529,7 @@ export class Store {
       return;
     }
     this.fitWanted = false;
+    this.wholeLap = true;
     this.span = extent;
     this.end = extent;
   }
@@ -636,25 +538,31 @@ export class Store {
 
   private reset(): void {
     for (const s of this.series.values()) s.clear();
+    this.live.clear();
+    this.liveNumber = null;
+    this.readBackAt = 0;
     this.epoch++;
     this.fetched = null;
     this.historyNote = "";
     this.followFetches = 0;
     this.lastSampleT = 0;
+    this.received = 0;
     this.shown = 0;
     this.follow = true;
     this.cursor = null;
   }
 
-  goLive(): void {
+  goLive(span = this.liveSpan): void {
     this.kind = "live";
     this.mode = "live";
     this.rate = 1;
     this.reset();
+    this.enterLive(span);
   }
 
   /** A fixed stretch of time: no feed, history only. */
   showRange(from: number, to: number): void {
+    this.followLap(false);
     this.kind = "range";
     this.mode = "live";
     this.rate = 1;
@@ -668,6 +576,7 @@ export class Store {
   /** One lap, and optionally a reference lap, on a lap axis. */
   showLaps(session: string, lap: LapInfo | null, reference: LapInfo | null, axis: Axis): void {
     if (this.kind !== "lap") {
+      this.followLap(false);
       this.kind = "lap";
       this.mode = "live";
       this.rate = 1;
@@ -706,8 +615,17 @@ export class Store {
     this.clampView();
   }
 
-  /** A channel of the lap shown (0) or of the reference lap (1). */
-  lapSeries(name: string, which: 0 | 1): Series | null {
+  /** A channel of the lap shown (0), of the reference lap (1), or of the lap before the one being driven (2). */
+  lapSeries(name: string, which: 0 | 1 | 2): Series | null {
+    if (this.onLiveLap) {
+      if (which === 0) return this.live.series(name);
+      if (which === 2) return name === DELTA_CHANNEL ? null : (this.live.previous?.series.get(name) ?? null);
+      const reference = this.liveReferenceLap();
+      const rule = this.ratios.get(name);
+      if (reference && rule) this.calculateLap(reference, name, rule);
+      return reference?.series(name, "distance", this.units.get(name) ?? "") ?? null;
+    }
+    if (which === 2) return null;
     if (name === DELTA_CHANNEL) return which === 0 ? this.delta() : null;
     const rule = this.ratios.get(name);
     const lap = this.laps[which];
@@ -717,6 +635,7 @@ export class Store {
 
   /** The track's sections along the lap shown, on the current axis. */
   stretches(): Stretch[] {
+    if (this.onLiveLap) return this.liveStretches();
     const lap = this.laps[0];
     if (this.kind !== "lap" || !lap || this.sections.length === 0 || !lap.ready("distance")) return [];
     const key = `${lap.session}|${lap.info.lap}|${lap.distVersion}|${this.axis}`;
@@ -731,6 +650,20 @@ export class Store {
         stretches.push({ name: section.name, kind: section.kind, from: place(from), to: place(to) });
       }
     }
+    this.stretchesHeld = { key, sections: this.sections, stretches };
+    return stretches;
+  }
+
+  private liveStretches(): Stretch[] {
+    // Without a reference lap the length of the lap is not known yet.
+    const extent = this.shownReference?.extent("distance") ?? 0;
+    if (extent <= 0) return [];
+    const key = `live|${extent}`;
+    const held = this.stretchesHeld;
+    if (held && held.key === key && held.sections === this.sections) return held.stretches;
+    const stretches = this.sections.flatMap((section) =>
+      pieces(section, extent).map(([from, to]) => ({ name: section.name, kind: section.kind, from, to })),
+    );
     this.stretchesHeld = { key, sections: this.sections, stretches };
     return stretches;
   }
@@ -753,6 +686,7 @@ export class Store {
   }
 
   startReplay(fromMs: number, rate: number, keep = false): void {
+    const span = this.liveSpan;
     this.kind = "live";
     this.mode = "replay";
     this.rate = rate;
@@ -763,8 +697,18 @@ export class Store {
       this.shown = fromMs;
     } else {
       this.reset();
+      this.enterLive(span);
     }
   }
+
+  /**
+   * Where the feed is to replay from: on from the newest sample received. The
+   * clock runs a little ahead of it, and starting there would leave a hole.
+   */
+  feedFrom(): number {
+    return this.received > 0 ? this.received + 0.001 : this.clock();
+  }
+  private received = 0;
 
   pause(): void {
     this.shown = this.clock();
@@ -778,10 +722,14 @@ export class Store {
     for (let i = 0; i + 2 < frame.length; i += 3) {
       const s = this.series.get(names[frame[i]]);
       const t = frame[i + 1];
-      if (s) s.append(t, frame[i + 2]);
+      if (s) {
+        s.append(t, frame[i + 2]);
+        if (this.followsLap) this.live.take(names[frame[i]], t, frame[i + 2]);
+      }
       if (t > newest) newest = t;
     }
     this.samplesTotal += frame.length / 3;
+    if (newest > this.received) this.received = newest;
     if (newest > this.lastSampleT || this.mode !== "replay") {
       this.lastSampleT = Math.max(newest, this.lastSampleT);
       this.lastSampleAt = performance.now();
@@ -797,22 +745,26 @@ export class Store {
       this.ensureLaps();
       return;
     }
+    if (this.onLiveLap) this.advanceLive();
     if (this.fetching || this.activeChannels().length === 0) return;
     const now = performance.now();
     if (now - this.lastFetchStart < 250) return;
     const key = `${this.epoch}|${this.activeChannels().join(",")}`;
-    const end = this.viewEnd();
-    const start = end - this.span;
+    // By distance the axis is no stretch of time: keep a little history, for
+    // the readouts.
+    const end = this.onLiveLap ? this.clock() : this.viewEnd();
+    const span = this.onLiveLap ? LIVE_LAP_HISTORY_MS : this.span;
+    const start = end - span;
     const f = this.fetched;
     let stale = !f || f.key !== key;
     if (f && !stale) {
-      const ratio = this.span / f.span;
+      const ratio = span / f.span;
       stale =
         ratio > 1.25 ||
         ratio < 0.8 ||
         start < f.from ||
         this.follow !== f.follow ||
-        (!this.follow && end > f.to + this.span * 0.02) ||
+        (!this.follow && end > f.to + span * 0.02) ||
         // While following, the tail carries the view. Refetch soon after a
         // start, to close the gap the settle time left, and then each minute
         // to fold the tail back into history.
@@ -821,17 +773,16 @@ export class Store {
     if (!stale) return;
     const settle = this.kind === "range" || this.mode === "live" ? LIVE_SETTLE_MS : 0;
     const newest = this.clock() - settle;
-    const to = this.follow ? newest : Math.min(end + this.span * HISTORY_MARGIN, newest);
-    const from = start - this.span * HISTORY_MARGIN;
+    const to = this.follow ? newest : Math.min(end + span * HISTORY_MARGIN, newest);
+    const from = start - span * HISTORY_MARGIN;
     this.followFetches = this.follow && f && f.key === key ? this.followFetches + 1 : 1;
-    void this.fetchHistory(key, from, to);
+    void this.fetchHistory(key, from, to, span);
   }
 
-  private async fetchHistory(key: string, from: number, to: number): Promise<void> {
+  private async fetchHistory(key: string, from: number, to: number, span: number): Promise<void> {
     this.fetching = true;
     this.lastFetchStart = performance.now();
     const names = this.activeChannels();
-    const span = this.span;
     const follow = this.follow;
     const epoch = this.epoch;
     try {
@@ -874,12 +825,23 @@ export class Store {
 
   /** Called every frame in a lap view: fetch what the laps shown still lack. */
   private ensureLaps(): void {
-    for (const lap of this.laps) {
-      if (!lap || lap.pending.size > 0) continue;
-      const missing = [...LAP_BASE_CHANNELS, ...this.activeChannels()].filter((name) => !lap.raw.has(name));
-      if (missing.length > 0) void this.fetchLap(lap, [...new Set(missing)].slice(0, LAP_FETCH_CHANNELS));
+    for (const lap of this.laps) if (lap) this.fetchLacking(lap);
+    const [lap, reference] = this.laps;
+    if (lap?.ready("distance")) {
+      // Both laps by where the car was. The lap's length changes by a few
+      // metres; a whole lap in view stays whole.
+      const whole = this.axis === "distance" && this.span === this.lapExtent() && this.end === this.span;
+      reference?.alignTo(null);
+      lap.alignTo(reference?.ruler() ?? null);
+      if (whole) this.fit();
     }
     if (this.fitWanted) this.fit();
+  }
+
+  private fetchLacking(lap: LapData): void {
+    if (lap.pending.size > 0) return;
+    const missing = [...LAP_BASE_CHANNELS, ...this.activeChannels()].filter((name) => !lap.raw.has(name));
+    if (missing.length > 0) void this.fetchLap(lap, [...new Set(missing)].slice(0, LAP_FETCH_CHANNELS));
   }
 
   private async fetchLap(lap: LapData, names: string[]): Promise<void> {

@@ -153,6 +153,21 @@ def test_append_samples_sends_only_wanted_numeric_channels_in_physical_units():
     assert list(out) == [0.0, 1_000_006.0, pytest.approx(90.0), 1.0, 1_000_007.0, 1.0]
 
 
+@pytest.mark.parametrize(
+    ("event", "value"),
+    [
+        ('{"type":"pit_entry","pit_status":"pit"}', 1.0),
+        ('{"type":"sector_completed","pit_status":"track"}', 0.0),
+        ('{"type":"lap_completed"}', None),
+        ('{"pit_status":["pit"]}', None),
+        ("[]", None),
+        ("not json", None),
+    ],
+)
+def test_a_lap_event_says_whether_the_car_is_in_the_pits(event, value):
+    assert history.in_pit(event) == value
+
+
 def test_channel_tables_wait_for_an_unknown_generation():
     assert ChannelTables(RegistryCache()).table(3) is None
 
@@ -387,6 +402,7 @@ def _telemetry_registry() -> pb.ChannelRegistry:
     registry.channels.add(id=2, name="car.coolant_temp", units="K", type=pb.ValueType.DOUBLE)
     registry.channels.add(id=3, name="lap.number", type=pb.ValueType.UINT)
     registry.channels.add(id=4, name="lap.last_time", units="s", type=pb.ValueType.DOUBLE)
+    registry.channels.add(id=5, name="lap.event", type=pb.ValueType.STRING)
     return registry
 
 
@@ -461,6 +477,20 @@ def _seed_samples(conn: psycopg.Connection) -> None:
         "FROM generate_series(1, 2) i, channels c WHERE c.name = 'lap.number'",
         (T0_MS,),
     )
+    # Lap events: in the pits before the samples above, out among them.
+    conn.execute(
+        "INSERT INTO channels (vehicle_id, name, units, value_type) "
+        "VALUES (%s, 'lap.event', '', 6)",
+        (VEHICLE,),
+    )
+    conn.execute(
+        "INSERT INTO samples (time, channel_key, value_text) "
+        "SELECT to_timestamp(%s / 1000.0) + step * interval '1 s', c.channel_key, event "
+        'FROM channels c, (VALUES (-30, \'{"type":"pit_entry","pit_status":"pit"}\'), '
+        '  (1.25, \'{"type":"pit_exit","pit_status":"track"}\')) AS e(step, event) '
+        "WHERE c.name = 'lap.event'",
+        (T0_MS,),
+    )
     conn.execute(
         "INSERT INTO track_sections (track_name, seq, name, kind, start_m, end_m, lap_length_m) "
         "VALUES ('Test-Track', 1, 'T1', 'corner', 100, 250, 1000), "
@@ -531,6 +561,7 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             assert [(c["name"], c["units"]) for c in listed] == [
                 ("car.coolant_temp", "°C"),
                 ("car.rpm", "RPM"),
+                ("lap.in_pit", ""),
                 ("lap.last_time", "s"),
                 ("lap.number", ""),
                 ("strategy.fuel_remaining_l", "L"),
@@ -540,6 +571,7 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             assert [(c.get("held"), c.get("format")) for c in listed] == [
                 (None, None),
                 (None, None),
+                (True, None),
                 (True, "lap_time"),
                 (True, None),
                 (True, None),
@@ -581,6 +613,12 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
             )
             series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
             assert series["strategy.fuel_remaining_l"] == {"t": [T0_MS + 1500], "avg": [None]}
+
+            # Whether the car is in the pits, read from its lap events.
+            query = f"channels=lap.in_pit,car.rpm&from={T0_MS}&to={T0_MS + 2000}&points=1000"
+            series = (await asyncio.to_thread(get, f"/api/history?{query}"))["series"]
+            assert series["lap.in_pit"] == {"t": [T0_MS - 30_000, T0_MS + 1250], "avg": [1, 0]}
+            assert len(series["car.rpm"]["t"]) == 20
 
             alerts = await asyncio.to_thread(get, "/api/alerts")
             assert alerts == {
@@ -638,6 +676,17 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 )
                 assert frame.tolist() == [0.0, T0_MS + 60_000, pytest.approx(80.0)]
 
+                # Live, a lap event says whether the car is in the pits.
+                await ask(op="channels", channels=["car.rpm", "lap.in_pit"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+                batch = pb.SampleBatch(
+                    registry_seq=1, batch_epoch_unix_ms=T0_MS + 61_000, format_version=1
+                )
+                batch.samples.add(channel_id=5, t_offset_us=0, s='{"pit_status":"pit"}')
+                await js.publish(f"tele.{VEHICLE}.derived", batch.SerializeToString())
+                frame = await _until(socket, lambda m: isinstance(m, array))
+                assert frame.tolist() == [1.0, T0_MS + 61_000, 1.0]
+
                 # A strategy evaluation stored while the page is live reaches it.
                 await ask(op="channels", channels=["car.rpm", "strategy.fuel_remaining_l"])
                 await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
@@ -668,6 +717,15 @@ def test_history_live_replay_and_workbooks_end_to_end(nats_url, timescale_dsn, t
                 while len(played) < 6:
                     played.extend(await _until(socket, lambda m: isinstance(m, array)))
                 assert played[:6] == [0.0, T0_MS - 120_000, 5.0, 0.0, T0_MS - 60_000, 6.0]
+
+                # A replay of the pits alone crosses the stretch between two events.
+                await ask(op="channels", channels=["lap.in_pit"])
+                await _until(socket, lambda m: isinstance(m, dict) and m["type"] == "channels")
+                await ask(op="replay", from_ms=T0_MS - 300_000, rate=20.0)
+                played = []
+                while len(played) < 6:
+                    played.extend(await _until(socket, lambda m: isinstance(m, array)))
+                assert played[:6] == [0.0, T0_MS - 30_000, 1.0, 0.0, T0_MS + 1250, 0.0]
 
                 # A replay plays the same evaluations, the end included, and
                 # goes on to later ones with no samples from the car between.

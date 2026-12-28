@@ -23,7 +23,16 @@ import { MapPanel, mapPanels } from "./map";
 import { dropFrom } from "./popup";
 import { ReadoutsPanel, readoutPanels } from "./readouts";
 import type { Section } from "./sections";
-import { describeSession, lapAt, sessionAt, stintsOf, type SessionInfo } from "./sessions";
+import {
+  describeSession,
+  lapAt,
+  lapNumberFrom,
+  referenceLap,
+  sessionAt,
+  stintsOf,
+  type LiveReference,
+  type SessionInfo,
+} from "./sessions";
 import { alertsStrip } from "./alerts";
 import { HISTORY_UNAVAILABLE, Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
@@ -40,6 +49,9 @@ const LAPS_FRESH_MS = 15_000;
 const SESSIONS_FRESH_MS = 30_000;
 // The session picker's entry for the car as it runs, beside the sessions.
 const CAR_NOW = "now";
+// After a crossing, how often and for how long to ask for the lap that ended.
+const NEW_LAP_POLL_MS = 5_000;
+const NEW_LAP_WAIT_MS = 60_000;
 const SPANS: [string, number][] = [
   ["10 s", 10_000],
   ["1 min", 60_000],
@@ -49,7 +61,7 @@ const SPANS: [string, number][] = [
 ];
 
 type ViewState =
-  | { kind: "live"; span: number }
+  | { kind: "live"; span: number; axis?: Axis; ref?: LiveReference }
   | { kind: "range"; from: number; to: number }
   | { kind: "lap"; session: string; lap: number | null; ref: number | "fastest" | null; axis: Axis };
 
@@ -136,7 +148,7 @@ function newId(): string {
 function sheetSignature(sheet: Sheet): string {
   const view =
     sheet.view.kind === "live"
-      ? { kind: "live", span: sheet.view.span }
+      ? { kind: "live", span: sheet.view.span, axis: sheet.view.axis === "distance" ? "distance" : undefined }
       : sheet.view.kind === "lap"
         ? { kind: "lap", axis: sheet.view.axis }
         : { kind: "range" };
@@ -208,9 +220,9 @@ async function main(): Promise<void> {
   const activeSheet = () => workbook.sheets.find((s) => s.id === workbook.active)!;
 
   const lapLists = new Map<string, { at: number; laps: LapInfo[] }>();
-  const lapsOf = async (session: string): Promise<LapInfo[]> => {
+  const lapsOf = async (session: string, fresh = false): Promise<LapInfo[]> => {
     const held = lapLists.get(session);
-    if (held && performance.now() - held.at < LAPS_FRESH_MS) return held.laps;
+    if (!fresh && held && performance.now() - held.at < LAPS_FRESH_MS) return held.laps;
     try {
       const response = await fetch(`/api/laps?session=${encodeURIComponent(session)}`);
       if (!response.ok) throw new Error(`laps ${response.status}`);
@@ -402,6 +414,10 @@ async function main(): Promise<void> {
   };
   let lapList: LapInfo[] = [];
   let liveSpan = 60_000;
+  /** What a lap being driven is drawn against. */
+  let liveReference: LiveReference = "fastest";
+  /** The session a reference lap was chosen from by number. */
+  let liveReferenceSession = "";
   let applying = 0;
   let controlsStale = true;
 
@@ -445,8 +461,11 @@ async function main(): Promise<void> {
   const applyView = (view: ViewState) => {
     applying++;
     if (view.kind === "live") {
-      store.goLive();
-      store.span = liveSpan = view.span;
+      liveSpan = view.span;
+      liveReference = view.ref === undefined ? "fastest" : view.ref;
+      liveReferenceSession = "";
+      store.setLiveAxis(view.axis ?? "time");
+      store.goLive(liveSpan);
       feed.sendMode();
     } else if (view.kind === "range") {
       store.showRange(view.from, view.to);
@@ -461,7 +480,7 @@ async function main(): Promise<void> {
   };
 
   const currentView = (): ViewState => {
-    if (store.kind === "live") return { kind: "live", span: store.span };
+    if (store.kind === "live") return { kind: "live", span: store.liveSpan, axis: store.liveAxis, ref: liveReference };
     if (store.kind === "range") return { kind: "range", from: store.end - store.span, to: store.end };
     return { kind: "lap", ...lapChoice };
   };
@@ -779,7 +798,7 @@ async function main(): Promise<void> {
     button.onclick = () => {
       if (store.kind === kind) return;
       if (kind === "live") {
-        applyView({ kind: "live", span: liveSpan });
+        applyView({ kind: "live", span: liveSpan, axis: store.liveAxis, ref: liveReference });
       } else if (kind === "range") {
         // Keep looking at what was on screen: the lap, or the live window.
         const lap = store.kind === "lap" ? store.laps[0] : null;
@@ -895,7 +914,6 @@ async function main(): Promise<void> {
   });
   const followCar = () => {
     store.goLive();
-    store.span = liveSpan;
     feed.sendMode();
   };
   const replayFrom = (from: number) => {
@@ -915,14 +933,14 @@ async function main(): Promise<void> {
   const replayLapSelect = el("select", { title: "The lap being replayed. Choose a stint or a lap to replay from it" });
   const replayLapGroup = el("div", { className: "group" }, el("label", {}, "Lap"), replayLapSelect);
   const replayLaps = { session: "", count: -1, laps: [] as LapInfo[], askedAt: -Infinity };
-  const updateReplayLaps = async (session: SessionInfo) => {
+  const updateReplayLaps = async (session: SessionInfo, fresh = false) => {
     // Its laps are asked for once, and again when the session has more of them.
-    if (replayLaps.session === session.id && replayLaps.count === session.laps) return;
+    if (!fresh && replayLaps.session === session.id && replayLaps.count === session.laps) return;
     if (performance.now() - replayLaps.askedAt < 5_000 && replayLaps.session === session.id) return;
     if (replayLaps.session !== session.id) Object.assign(replayLaps, { session: session.id, count: -1, laps: [] });
     replayLaps.askedAt = performance.now();
     renderReplayLaps();
-    const laps = await lapsOf(session.id);
+    const laps = await lapsOf(session.id, fresh);
     if (replayLaps.session !== session.id || laps.length === 0) return;
     replayLaps.count = session.laps;
     replayLaps.laps = laps;
@@ -974,12 +992,104 @@ async function main(): Promise<void> {
   followButton.onclick = () => {
     store.follow = true;
   };
+
+  // The lap being driven, against a reference lap.
+  const liveAxisButtons: [Axis, HTMLButtonElement][] = [
+    ["time", el("button", { textContent: "Time", title: "Draw against the clock" })],
+    [
+      "distance",
+      el("button", { textContent: "Distance", title: "Draw each lap by distance as it is driven, against a reference lap" }),
+    ],
+  ];
+  for (const [axis, button] of liveAxisButtons) {
+    button.onclick = () => {
+      store.setLiveAxis(axis);
+      updateLiveReference();
+    };
+  }
+  const liveRefSelect = el("select", { title: "The lap to draw the one being driven against" });
+  const liveFitButton = el("button", { textContent: "Whole lap", title: "Show the whole lap" });
+  liveFitButton.onclick = () => store.fit();
+  liveRefSelect.onchange = () => {
+    const value = liveRefSelect.value;
+    liveReference = value === "" ? null : value === "fastest" || value === "previous" ? value : Number(value);
+    liveReferenceSession = replayLaps.session;
+    liveRefSelect.blur();
+    updateLiveReference();
+  };
+  const renderLiveReference = (laps: LapInfo[], found: LapInfo | null) => {
+    if (document.activeElement === liveRefSelect) return;
+    const rule = (name: LiveReference, text: string) =>
+      liveReference === name && found ? `${text} (${describeLap(found)})` : text;
+    const wanted = `${replayLaps.session}|${laps.length}|${liveReference}|${found?.lap}`;
+    if (liveRefSelect.dataset.shown !== wanted) {
+      liveRefSelect.dataset.shown = wanted;
+      liveRefSelect.replaceChildren(
+        el("option", { value: "", textContent: "None" }),
+        el("option", { value: "fastest", textContent: rule("fastest", "Fastest clean lap so far") }),
+        el("option", { value: "previous", textContent: rule("previous", "Previous lap") }),
+        ...[...laps].reverse().map((lap) => el("option", { value: String(lap.lap), textContent: describeLap(lap) })),
+      );
+    }
+    const value = liveReference === null ? "" : String(liveReference);
+    if (liveRefSelect.value !== value) liveRefSelect.value = value;
+  };
+  let crossing = { start: NaN, seen: 0, asked: 0 };
+  /** Settle which lap the one being driven is drawn against. Called each second, and at each crossing. */
+  const updateLiveReference = () => {
+    if (!store.onLiveLap) return;
+    const now = performance.now();
+    const start = store.live.start;
+    if (!Object.is(crossing.start, start)) crossing = { start, seen: now, asked: now };
+    const session = sessionAt(sessions, store.clock());
+    if (!session) {
+      store.setLiveReference("", null);
+      store.liveNumber = null;
+      store.referenceNote = "No reference lap: not in a session";
+      store.sections = [];
+      renderLiveReference([], null);
+      return;
+    }
+    // The lap that has just ended is on its way to the database.
+    const newest = replayLaps.laps[replayLaps.laps.length - 1];
+    const awaited =
+      store.mode === "live" &&
+      replayLaps.session === session.id &&
+      (!newest || newest.end_ms < start - 1_500) &&
+      now - crossing.seen < NEW_LAP_WAIT_MS &&
+      now - crossing.asked > NEW_LAP_POLL_MS;
+    if (awaited) crossing.asked = now;
+    void updateReplayLaps(session, awaited);
+    const laps = replayLaps.session === session.id ? replayLaps.laps : [];
+    if (typeof liveReference === "number" && liveReferenceSession !== session.id) {
+      // A lap number means nothing in another session.
+      if (liveReferenceSession) liveReference = "fastest";
+      liveReferenceSession = session.id;
+    }
+    const found = referenceLap(laps, liveReference, Number.isNaN(start) ? store.clock() : start);
+    store.setLiveReference(session.id, found);
+    store.liveNumber = lapNumberFrom(laps, start);
+    store.referenceNote =
+      liveReference === null || found || laps.length === 0
+        ? ""
+        : liveReference === "previous"
+          ? "No lap to compare with yet"
+          : "No clean lap yet";
+    renderLiveReference(laps, found);
+    void sectionsOf(session.track).then((sections) => {
+      if (store.onLiveLap && sessionAt(sessions, store.clock())?.id === session.id) store.sections = sections;
+    });
+  };
+  const windowGroup = el("div", { className: "group" }, el("label", {}, "Window"), ...spanButtons, followButton);
+  const liveReferenceGroup = el("div", { className: "group" }, el("label", {}, "Reference"), liveRefSelect, liveFitButton);
   const liveGroups = [
     el("div", { className: "group" }, liveButton),
     replayLapGroup,
     el("div", { className: "group" }, rateSelect, pauseButton),
     el("div", { className: "group" }, el("label", {}, "Replay from"), fromInput, replayButton),
-    el("div", { className: "group" }, el("label", {}, "Window"), ...spanButtons, followButton),
+    el("div", { className: "group" }, el("label", {}, "Axis"), ...liveAxisButtons.map(([, b]) => b)),
+    windowGroup,
+    liveReferenceGroup,
   ];
 
   // Time range.
@@ -1149,6 +1259,7 @@ async function main(): Promise<void> {
   const frame = () => {
     const started = performance.now();
     store.ensureHistory();
+    if (store.onLiveLap && !Object.is(store.live.start, crossing.start)) updateLiveReference();
     for (const panel of tracePanels) panel.draw();
     for (const panel of mapPanels) panel.draw();
     for (const panel of ggPanels) panel.draw();
@@ -1193,6 +1304,10 @@ async function main(): Promise<void> {
       void updateReplayLaps(replayed);
       followReplayLap();
     }
+    windowGroup.hidden = store.kind !== "live" || store.onLiveLap;
+    liveReferenceGroup.hidden = !store.onLiveLap;
+    for (const [axis, button] of liveAxisButtons) button.classList.toggle("on", store.liveAxis === axis);
+    updateLiveReference();
     wholeSession.disabled = store.kind !== "range" || !shownSession();
 
     liveButton.classList.toggle("on", store.mode === "live");
@@ -1234,6 +1349,8 @@ async function main(): Promise<void> {
       text = "Live: no data arriving";
       ok = false;
     }
+    const lapNote = store.onLiveLap && performance.now() >= noticeUntil ? store.liveNote() : "";
+    if (lapNote && ok) text += ` · ${lapNote}`;
     if (store.historyNote === HISTORY_UNAVAILABLE) {
       ok = false;
       if (performance.now() >= noticeUntil) text += " · history unavailable";

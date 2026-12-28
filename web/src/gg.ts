@@ -8,7 +8,8 @@
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { indexAt, pairG, reach, tenths, type Cloud } from "./cloud";
-import type { LapData, Series, Store } from "./store";
+import { ReferenceTick } from "./reference";
+import type { LapShape, Series, Store } from "./store";
 import { LAP, REFERENCE } from "./trace";
 
 export const LATERAL_CHANNEL = "fused.accel_lat";
@@ -27,24 +28,35 @@ export const ggPanels = new Set<GgPanel>();
 export class GgPanel implements IContentRenderer {
   readonly element: HTMLElement;
   private readonly legend: HTMLElement;
+  private readonly keys: HTMLElement;
+  private readonly reference: ReferenceTick;
+  private params: GroupPanelPartInitParameters | null = null;
   private readonly canvas: HTMLCanvasElement;
   private lateral: Series | null = null;
   private longitudinal: Series | null = null;
   private visible = true;
   private legendText = "";
   // Lap clouds are rebuilt only when the lap, its samples or the axis change.
-  private readonly lapClouds = new Map<string, { source: unknown; cloud: Cloud }>();
+  private readonly lapClouds = new Map<string, Cloud>();
 
   constructor(private readonly store: Store) {
     this.element = document.createElement("div");
     this.element.className = "map";
     this.legend = document.createElement("div");
     this.legend.className = "map-legend";
+    this.keys = document.createElement("div");
+    this.keys.className = "map-keys";
+    this.reference = new ReferenceTick(store, document, true, (on) =>
+      this.params?.api.updateParameters({ reference: on }),
+    );
+    this.legend.append(this.keys, this.reference.element);
     this.canvas = document.createElement("canvas");
     this.element.append(this.legend, this.canvas);
   }
 
-  init(_params: GroupPanelPartInitParameters): void {
+  init(params: GroupPanelPartInitParameters): void {
+    this.params = params;
+    this.reference.set(params.params?.reference !== false);
     this.lateral = this.store.acquire(LATERAL_CHANNEL);
     this.longitudinal = this.store.acquire(LONGITUDINAL_CHANNEL);
     ggPanels.add(this);
@@ -65,20 +77,21 @@ export class GgPanel implements IContentRenderer {
     this.lateral = this.longitudinal = null;
   }
 
-  private lapCloud(lap: LapData | null): Cloud | null {
-    if (!lap) return null;
-    const store = this.store;
-    const lateral = lap.raw.get(LATERAL_CHANNEL);
-    const longitudinal = lap.raw.get(LONGITUDINAL_CHANNEL);
-    if (!lateral || !longitudinal || !lap.ready(store.axis)) return null;
-    const key = `${lap.session}|${lap.info.lap}|${store.axis}|${lap.distVersion}`;
+  private lapCloud(lap: LapShape | null): Cloud | null {
+    const lateral = lap?.columns(LATERAL_CHANNEL);
+    const longitudinal = lap?.columns(LONGITUDINAL_CHANNEL);
+    if (!lap || !lateral || !longitudinal) return null;
+    const key = `${lap.key}|${lateral.t.length}`;
     const held = this.lapClouds.get(key);
-    if (held && held.source === lateral) return held.cloud;
+    if (held) return held;
     const across = tenths(lateral.t, lateral.avg);
     const along = tenths(longitudinal.t, longitudinal.avg);
-    const cloud = pairG(across.t, across.v, along.t, along.v, (t) => lap.xOfT(t, store.axis));
+    const cloud = pairG(across.t, across.v, along.t, along.v, (t) => lap.xOfT(t));
+    // A lap being driven has a new cloud each frame; it must not push out the
+    // reference lap's.
+    if (this.store.onLiveLap && lap.key.startsWith("live")) return cloud;
     if (this.lapClouds.size > 8) this.lapClouds.clear();
-    this.lapClouds.set(key, { source: lateral, cloud });
+    this.lapClouds.set(key, cloud);
     return cloud;
   }
 
@@ -119,11 +132,12 @@ export class GgPanel implements IContentRenderer {
     ctx.font = "11px system-ui, sans-serif";
 
     const store = this.store;
-    const lapView = store.kind === "lap";
+    const lapView = store.onLap;
+    const withReference = this.reference.on;
     const end = store.viewEnd();
     const start = end - store.span;
-    const main = lapView ? this.lapCloud(store.laps[0]) : this.timeCloud(start, end);
-    const reference = lapView ? this.lapCloud(store.laps[1]) : null;
+    const main = lapView ? this.lapCloud(store.lapShape(0)) : this.timeCloud(start, end);
+    const reference = withReference ? this.lapCloud(store.lapShape(1)) : null;
     this.setLegend(lapView, reference !== null);
 
     const radius = Math.min(width, height) / 2 - PADDING;
@@ -165,7 +179,7 @@ export class GgPanel implements IContentRenderer {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillStyle = TEXT_SECONDARY;
-      ctx.fillText(lapView && !store.laps[0] ? "Choose a lap" : "No g in view", cx, cy + radius / 2);
+      ctx.fillText(store.kind === "lap" && !store.laps[0] ? "Choose a lap" : "No g in view", cx, cy + radius / 2);
       return;
     }
 
@@ -222,7 +236,7 @@ export class GgPanel implements IContentRenderer {
       }
       const i = indexAt(main, cursor);
       if (i >= 0) ring(main, i, POINT);
-    } else if (store.kind === "live") {
+    } else if (store.kind === "live" && !(store.onLiveLap && store.live.phase === "pit")) {
       // What the car is doing now.
       ring(main, main.n - 1, POINT);
     }
@@ -230,9 +244,10 @@ export class GgPanel implements IContentRenderer {
 
   private setLegend(lapView: boolean, hasReference: boolean): void {
     const store = this.store;
-    const text = lapView
-      ? `${store.laps[0]?.info.lap ?? ""}|${hasReference ? store.laps[1]?.info.lap : ""}`
-      : store.kind;
+    const lap = lapView ? store.lapShape(0) : null;
+    const reference = hasReference ? store.lapShape(1) : null;
+    const note = store.onLiveLap ? store.liveNote() : "";
+    const text = lapView ? `${lap?.label ?? ""}|${reference?.label ?? ""}|${note}` : store.kind;
     if (text === this.legendText) return;
     this.legendText = text;
     const doc = this.element.ownerDocument;
@@ -245,12 +260,12 @@ export class GgPanel implements IContentRenderer {
       chip.append(swatch, label);
       return chip;
     };
-    this.legend.replaceChildren();
+    this.keys.replaceChildren();
     if (!lapView) {
-      this.legend.append(item(POINT, store.kind === "live" ? "g over the window shown" : "g over the range shown"));
+      this.keys.append(item(POINT, store.kind === "live" ? "g over the window shown" : "g over the range shown"));
       return;
     }
-    if (store.laps[0]) this.legend.append(item(POINT, `Lap ${store.laps[0].info.lap}`));
-    if (hasReference && store.laps[1]) this.legend.append(item(REFERENCE, `Reference lap ${store.laps[1].info.lap}`));
+    if (lap) this.keys.append(item(POINT, note ? `${lap.label} · ${note}` : lap.label));
+    if (reference) this.keys.append(item(REFERENCE, reference.label));
   }
 }

@@ -16,6 +16,7 @@ from array import array
 from core.pb import telemetry_pb2 as pb
 from pit.registry_cache import SUPPORTED_FORMAT_VERSIONS, RegistryCache
 from pit.workbench.display import Conversion, DisplayConfig
+from pit.workbench.history import IN_PIT_CHANNEL, LAP_EVENT_CHANNEL, in_pit
 
 FRAME_FIELDS = 3
 
@@ -53,7 +54,10 @@ def append_samples(
     wanted: dict[str, int],
     out: array,
 ) -> int:
-    """Append the wanted numeric samples of one batch to ``out``; returns how many."""
+    """Append the wanted numeric samples of one batch to ``out``; returns how many.
+
+    A lap event is text; what it says of the pits is sent as `IN_PIT_CHANNEL`.
+    """
     if batch.format_version not in SUPPORTED_FORMAT_VERSIONS:
         return 0
     epoch = float(batch.batch_epoch_unix_ms)
@@ -61,6 +65,13 @@ def append_samples(
     for sample in batch.samples:
         entry = table.get(sample.channel_id)
         if entry is None:
+            continue
+        if entry[0] == LAP_EVENT_CHANNEL:
+            index = wanted.get(IN_PIT_CHANNEL)
+            value = in_pit(sample.s) if index is not None else None
+            if value is not None:
+                out.extend((float(index), epoch + sample.t_offset_us / 1000.0, value))
+                count += 1
             continue
         index = wanted.get(entry[0])
         if index is None:

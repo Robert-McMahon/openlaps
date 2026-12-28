@@ -30,6 +30,48 @@ once its first lap is complete.
 
 **Replay from** starts a replay at an exact time.
 
+### Live against a reference lap
+
+In the Live view, **Axis: Distance** draws the lap being driven against a
+reference lap, by distance around the lap. It works for the car and for a
+replay. **Whole lap** goes back to the full lap after zooming in.
+
+| Reference | Compares with |
+| --- | --- |
+| Fastest clean lap so far | The fastest clean lap of the session that had finished by then. In a replay, laps still to come do not count |
+| Previous lap | The lap before this one |
+| A lap by number | That lap |
+| None | Nothing |
+
+At the start/finish line a new lap begins. The lap before stays, faint, ahead
+of the car until the new lap reaches it. It is left out when it is already the
+reference lap.
+
+The reference lap and `lap.delta` are shown only where comparing makes sense.
+Otherwise the panels say why:
+
+| Panels say | When |
+| --- | --- |
+| In pit | From the pit entry line. The rest of the lap is not compared |
+| Out lap | From the pit exit to the next crossing of the start/finish line |
+| Part lap | The timing did not start at the start/finish line, for example after the car's computer restarted |
+| Stopped | The lap has gone on for more than 30 minutes without a pit stop |
+| Waiting for the start/finish line | No lap has started yet |
+| No clean lap yet | The session has no clean lap to compare with |
+| Reading the start of the lap | The page was opened, or the replay started, part-way round, and the lap so far is being read from the history |
+
+**Reference**, a tickbox on each trace, track map, g-g and readouts panel,
+shows or hides the reference lap in that panel. It is on to begin with, except
+in readouts, and is saved in the workbook. It works in the Lap view too.
+
+Laps are lined up by where the car was on the track, from its GPS position, and
+not by the distance it had driven: two laps on different lines differ in length
+by several metres. Where the car is more than 15 m from the reference lap's
+line, distance driven is used until it is back. The Lap view does the same, so
+both views give the same delta.
+
+### Panels
+
 | Panel | Shows |
 | --- | --- |
 | Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |
@@ -52,6 +94,9 @@ its layout back as it started.
 Scroll to zoom, drag to pan, double-click to go back to the newest data or the
 whole lap. A readout shows a dash when its channel has sent nothing for 30 s,
 unless the channel is one that is only sent when it changes (see below).
+
+`lap.in_pit` is 1 from the pit entry line to the pit exit line and 0 elsewhere.
+The workbench works it out from the car's lap events.
 
 Three channels come from the pit's strategy service and not from the car:
 `strategy.fuel_remaining_l`, `strategy.burn_l_per_lap` and

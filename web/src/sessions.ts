@@ -84,3 +84,33 @@ export function stintsOf(laps: LapInfo[]): Stint[] {
   }
   return stints;
 }
+
+/** Which lap to draw the one being driven against: by rule, or by its number. */
+export type LiveReference = "fastest" | "previous" | number | null;
+
+// A lap ends when the next begins, worked out from two different samples.
+const SAME_CROSSING_MS = 1_500;
+
+/** The reference lap for a lap that began at `start`. Only laps finished by then count, except one chosen by number. */
+export function referenceLap(laps: LapInfo[], choice: LiveReference, start: number): LapInfo | null {
+  if (choice === null) return null;
+  if (typeof choice === "number") return laps.find((l) => l.lap === choice) ?? null;
+  let found: LapInfo | null = null;
+  for (const lap of laps) {
+    if (lap.time_s === null || lap.end_ms > start + SAME_CROSSING_MS) continue;
+    if (choice === "previous") {
+      // A stop is no lap to compare with: the last one driven on track.
+      if (lap.kind === "flying") found = lap;
+    } else if (lap.clean && (!found || lap.time_s < found.time_s!)) {
+      found = lap;
+    }
+  }
+  return found;
+}
+
+/** The number of the lap that began at `start`, from the lap that ended there. */
+export function lapNumberFrom(laps: LapInfo[], start: number): number | null {
+  const before = laps.find((l) => Math.abs(l.end_ms - start) <= SAME_CROSSING_MS);
+  if (before) return before.lap + 1;
+  return laps.find((l) => Math.abs(l.start_ms - start) <= SAME_CROSSING_MS)?.lap ?? null;
+}

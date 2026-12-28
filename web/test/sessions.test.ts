@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { describeSession, lapAt, sessionAt, stintsOf, type SessionInfo } from "../src/sessions.ts";
+import { describeSession, lapAt, lapNumberFrom, referenceLap, sessionAt, stintsOf, type SessionInfo } from "../src/sessions.ts";
 
 process.env.TZ = "Australia/Perth";
 const at = (text: string) => new Date(`${text}+08:00`).getTime();
@@ -70,4 +70,25 @@ test("a stint starts at its first lap", () => {
     stintsOf(laps).map((s) => [s.number, s.driver, s.lap.lap]),
     [[1, "A", 1], [2, "B", 4]],
   );
+});
+
+test("the reference lap is the fastest clean one so far, the last on track, or one by number", () => {
+  const laps = [
+    { ...lap(1, 0, 110_000) },
+    { ...lap(2, 110_000, 200_000) },
+    { ...lap(3, 200_000, 280_000), clean: false, kind: "in" },
+    { ...lap(4, 280_000, 380_000) },
+    { ...lap(5, 380_000, 460_000) },
+  ];
+  assert.equal(referenceLap(laps, "fastest", 380_000)?.lap, 2); // not lap 5, still to come
+  assert.equal(referenceLap(laps, "fastest", 460_010)?.lap, 5);
+  assert.equal(referenceLap(laps, "previous", 380_000)?.lap, 4);
+  assert.equal(referenceLap(laps, "previous", 280_000)?.lap, 2); // over the in lap
+  assert.equal(referenceLap(laps, "fastest", 100_000), null);
+  assert.equal(referenceLap(laps, 5, 0)?.lap, 5);
+  assert.equal(referenceLap(laps, null, 460_000), null);
+  assert.equal(lapNumberFrom(laps, 380_005), 5);
+  assert.equal(lapNumberFrom(laps, 460_000), 6);
+  assert.equal(lapNumberFrom(laps, 0), 1);
+  assert.equal(lapNumberFrom(laps, 50_000), null);
 });

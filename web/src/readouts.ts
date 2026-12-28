@@ -7,6 +7,7 @@
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
 import { stateOf } from "./limits";
 import { openPicker } from "./picker";
+import { ReferenceTick } from "./reference";
 import { DELTA_CHANNEL, type Series, type Store } from "./store";
 import { formatLapTime } from "./trace";
 
@@ -18,6 +19,8 @@ interface Tile {
   series: Series;
   box: HTMLElement;
   value: HTMLElement;
+  /** The reference lap's value at the same place. */
+  reference: HTMLElement;
 }
 
 export const readoutPanels = new Set<ReadoutsPanel>();
@@ -29,6 +32,7 @@ export class ReadoutsPanel implements IContentRenderer {
   private params: GroupPanelPartInitParameters | null = null;
   private visible = true;
   private last = 0;
+  private readonly reference: ReferenceTick;
 
   constructor(private readonly store: Store) {
     this.element.className = "readouts";
@@ -43,11 +47,16 @@ export class ReadoutsPanel implements IContentRenderer {
         MOST,
         (name) => this.addChannel(name),
       );
-    this.element.append(this.add);
+    // Off to start with: a readout is read at a glance.
+    this.reference = new ReferenceTick(store, document, false, (on) =>
+      this.params?.api.updateParameters({ reference: on }),
+    );
+    this.element.append(this.add, this.reference.element);
   }
 
   init(params: GroupPanelPartInitParameters): void {
     this.params = params;
+    this.reference.set(params.params?.reference === true);
     for (const name of (params.params?.channels as string[] | undefined) ?? []) this.addChannel(name, false);
     readoutPanels.add(this);
   }
@@ -84,10 +93,12 @@ export class ReadoutsPanel implements IContentRenderer {
     const figure = make("div", "readout-figure");
     // A lap time carries its own units: 1:24.40.
     figure.append(value, make("span", "readout-units", this.store.lapTimes.has(name) ? "" : series.units));
-    box.append(make("div", "readout-name", label(name)), figure, remove);
+    const reference = make("div", "readout-reference");
+    reference.hidden = true;
+    box.append(make("div", "readout-name", label(name)), figure, reference, remove);
     box.title = name;
     this.element.insertBefore(box, this.add);
-    this.tiles.push({ name, series, box, value });
+    this.tiles.push({ name, series, box, value, reference });
     if (persist) this.persist();
   }
 
@@ -104,22 +115,37 @@ export class ReadoutsPanel implements IContentRenderer {
     this.params?.api.updateParameters({ channels: this.tiles.map((t) => t.name) });
   }
 
+  private format(tile: Tile, v: number): string {
+    if (Number.isNaN(v)) return "–";
+    if (tile.name === DELTA_CHANNEL) return `${v > 0 ? "+" : ""}${v.toFixed(3)}`;
+    if (this.store.lapTimes.has(tile.name)) return formatLapTime(v * 1000, 2);
+    // A count or a switch has no unit and no fraction to show.
+    return tile.series.units === "" && Number.isInteger(v) ? String(v) : formatReadout(v);
+  }
+
   draw(): void {
     const now = performance.now();
     if (!this.visible || now - this.last < REFRESH_MS) return;
     this.last = now;
     const store = this.store;
     const lap = store.kind === "lap";
+    const live = store.onLiveLap;
+    const withReference = this.reference.on;
+    // Where on the lap to read the reference lap: the crosshair, or the car.
+    const place = store.cursor ?? (live ? store.live.x : store.lapExtent());
     // A lap has no "newest": without a crosshair, show its end.
-    const at = store.cursor ?? (lap ? store.lapExtent() : Math.min(store.viewEnd(), store.clock()));
+    const at = store.cursor ?? (lap ? store.lapExtent() : live ? store.clock() : Math.min(store.viewEnd(), store.clock()));
     for (const tile of this.tiles) {
-      const v = (lap ? store.lapSeries(tile.name, 0) : tile.series)?.valueAt(at) ?? NaN;
-      let text = "–";
-      if (!Number.isNaN(v)) {
-        if (tile.name === DELTA_CHANNEL) text = `${v > 0 ? "+" : ""}${v.toFixed(3)}`;
-        else if (store.lapTimes.has(tile.name)) text = formatLapTime(v * 1000, 2);
-        // A count or a switch has no unit and no fraction to show.
-        else text = tile.series.units === "" && Number.isInteger(v) ? String(v) : formatReadout(v);
+      // On the lap being driven, only the crosshair and the time against the
+      // reference are places on it: the rest is the newest there is.
+      const onLap = lap || (live && (store.cursor !== null || tile.name === DELTA_CHANNEL));
+      const v = onLap ? store.lapValue(tile.name, 0, place) : tile.series.valueAt(at);
+      const text = this.format(tile, v);
+      const r = withReference && tile.name !== DELTA_CHANNEL ? store.lapValue(tile.name, 1, place) : NaN;
+      const compared = Number.isNaN(r) ? "" : `ref ${this.format(tile, r)}`;
+      if (tile.reference.textContent !== compared) {
+        tile.reference.textContent = compared;
+        tile.reference.hidden = compared === "";
       }
       if (tile.value.textContent !== text) tile.value.textContent = text;
       const state = stateOf(v, store.limits.get(tile.name));

@@ -7,7 +7,8 @@
 // and pointing at the line moves the crosshair to that place.
 
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-core";
-import { LAT_CHANNEL, LON_CHANNEL, type LapData, type Series, type Store } from "./store";
+import { ReferenceTick } from "./reference";
+import { LAT_CHANNEL, LON_CHANNEL, type LapShape, type Series, type Store } from "./store";
 import { LAP, REFERENCE } from "./trace";
 
 const LINE = LAP;
@@ -97,13 +98,16 @@ export const mapPanels = new Set<MapPanel>();
 export class MapPanel implements IContentRenderer {
   readonly element: HTMLElement;
   private readonly legend: HTMLElement;
+  private readonly keys: HTMLElement;
+  private readonly reference: ReferenceTick;
+  private params: GroupPanelPartInitParameters | null = null;
   private readonly canvas: HTMLCanvasElement;
   private lat: Series | null = null;
   private lon: Series | null = null;
   private visible = true;
   private legendText = "";
   // Lap lines are rebuilt only when the lap, its samples or the axis change.
-  private readonly lapLines = new Map<string, { source: unknown; line: Line }>();
+  private readonly lapLines = new Map<string, Line>();
   // In a time view the frame only grows, so the map holds still as the car laps.
   private timeBounds: Bounds | null = null;
   private timeBoundsKey = "";
@@ -115,6 +119,12 @@ export class MapPanel implements IContentRenderer {
     this.element.className = "map";
     this.legend = document.createElement("div");
     this.legend.className = "map-legend";
+    this.keys = document.createElement("div");
+    this.keys.className = "map-keys";
+    this.reference = new ReferenceTick(store, document, true, (on) =>
+      this.params?.api.updateParameters({ reference: on }),
+    );
+    this.legend.append(this.keys, this.reference.element);
     this.canvas = document.createElement("canvas");
     this.element.append(this.legend, this.canvas);
     this.canvas.addEventListener("pointermove", (event) => this.point(event));
@@ -123,7 +133,9 @@ export class MapPanel implements IContentRenderer {
     });
   }
 
-  init(_params: GroupPanelPartInitParameters): void {
+  init(params: GroupPanelPartInitParameters): void {
+    this.params = params;
+    this.reference.set(params.params?.reference !== false);
     this.lat = this.store.acquire(LAT_CHANNEL);
     this.lon = this.store.acquire(LON_CHANNEL);
     mapPanels.add(this);
@@ -164,18 +176,19 @@ export class MapPanel implements IContentRenderer {
     this.store.cursor = best >= 0 ? drawn.line.x[best] : null;
   }
 
-  private lapLine(lap: LapData | null): Line | null {
-    if (!lap) return null;
-    const store = this.store;
-    const lat = lap.raw.get(LAT_CHANNEL);
-    const lon = lap.raw.get(LON_CHANNEL);
-    if (!lat || !lon || !lap.ready(store.axis)) return null;
-    const key = `${lap.session}|${lap.info.lap}|${store.axis}`;
+  private lapLine(lap: LapShape | null): Line | null {
+    const lat = lap?.columns(LAT_CHANNEL);
+    const lon = lap?.columns(LON_CHANNEL);
+    if (!lap || !lat || !lon) return null;
+    const key = `${lap.key}|${lat.t.length}`;
     const held = this.lapLines.get(key);
-    if (held && held.source === lat) return held.line;
-    const line = pair(lat.t, lat.avg, lon.t, lon.avg, (t) => lap.xOfT(t, store.axis));
+    if (held) return held;
+    const line = pair(lat.t, lat.avg, lon.t, lon.avg, (t) => lap.xOfT(t));
+    // A lap being driven has a new line each frame; it must not push out the
+    // reference lap's.
+    if (this.store.onLiveLap && lap.key.startsWith("live")) return line;
     if (this.lapLines.size > 8) this.lapLines.clear();
-    this.lapLines.set(key, { source: lat, line });
+    this.lapLines.set(key, line);
     return line;
   }
 
@@ -214,17 +227,20 @@ export class MapPanel implements IContentRenderer {
     ctx.font = "12px system-ui, sans-serif";
 
     const store = this.store;
-    const lapView = store.kind === "lap";
+    const lapView = store.onLap;
+    const withReference = this.reference.on;
     const end = store.viewEnd();
     const start = end - store.span;
-    const main = lapView ? this.lapLine(store.laps[0]) : this.timeLine(start, end);
-    const reference = lapView ? this.lapLine(store.laps[1]) : null;
+    const main = lapView ? this.lapLine(store.lapShape(0)) : this.timeLine(start, end);
+    const reference = withReference ? this.lapLine(store.lapShape(1)) : null;
     this.setLegend(lapView, reference !== null);
 
     let bounds: Bounds | null = null;
     if (lapView) {
       if (main) bounds = widen(bounds, main);
-      if (reference) bounds = widen(bounds, reference);
+      // The whole track frames a lap being driven, so the map holds still.
+      const frame = store.onLiveLap ? this.lapLine(store.lapShape("frame")) : reference;
+      if (frame) bounds = widen(bounds, frame);
     } else {
       const key = `${store.kind}|${store.epoch}`;
       if (key !== this.timeBoundsKey) {
@@ -234,12 +250,12 @@ export class MapPanel implements IContentRenderer {
       if (main) this.timeBounds = widen(this.timeBounds, main);
       bounds = this.timeBounds;
     }
-    if (!main || main.n === 0 || !bounds) {
+    if (!bounds || !main || (main.n === 0 && !store.onLiveLap)) {
       this.drawn = null;
       ctx.fillStyle = TEXT_SECONDARY;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(lapView && !store.laps[0] ? "Choose a lap" : "No position in view", width / 2, height / 2);
+      ctx.fillText(store.kind === "lap" && !store.laps[0] ? "Choose a lap" : "No position in view", width / 2, height / 2);
       return;
     }
 
@@ -313,6 +329,11 @@ export class MapPanel implements IContentRenderer {
       }
       const i = indexAt(main, cursor);
       if (i >= 0) dot(px[i], py[i], LINE, 5);
+    } else if (store.onLiveLap) {
+      // Where the car is now, in the pits as well.
+      const lat = this.lat?.valueAt(store.clock()) ?? NaN;
+      const lon = this.lon?.valueAt(store.clock()) ?? NaN;
+      if (Number.isFinite(lat) && Number.isFinite(lon)) dot(xOf(lon), yOf(lat), LINE, 5);
     } else if (!lapView && store.kind === "live") {
       // Where the car is now.
       dot(px[main.n - 1], py[main.n - 1], LINE, 5);
@@ -384,9 +405,10 @@ export class MapPanel implements IContentRenderer {
 
   private setLegend(lapView: boolean, hasReference: boolean): void {
     const store = this.store;
-    const text = lapView
-      ? `${store.laps[0]?.info.lap ?? ""}|${hasReference ? store.laps[1]?.info.lap : ""}`
-      : store.kind;
+    const lap = lapView ? store.lapShape(0) : null;
+    const reference = hasReference ? store.lapShape(1) : null;
+    const note = store.onLiveLap ? store.liveNote() : "";
+    const text = lapView ? `${lap?.label ?? ""}|${reference?.label ?? ""}|${note}` : store.kind;
     if (text === this.legendText) return;
     this.legendText = text;
     const doc = this.element.ownerDocument;
@@ -399,12 +421,12 @@ export class MapPanel implements IContentRenderer {
       chip.append(swatch, label);
       return chip;
     };
-    this.legend.replaceChildren();
+    this.keys.replaceChildren();
     if (!lapView) {
-      this.legend.append(item(LINE, store.kind === "live" ? "Line over the window shown" : "Line over the range shown"));
+      this.keys.append(item(LINE, store.kind === "live" ? "Line over the window shown" : "Line over the range shown"));
       return;
     }
-    if (store.laps[0]) this.legend.append(item(LINE, `Lap ${store.laps[0].info.lap}`));
-    if (hasReference && store.laps[1]) this.legend.append(item(REFERENCE, `Reference lap ${store.laps[1].info.lap}`));
+    if (lap) this.keys.append(item(LINE, note ? `${lap.label} · ${note}` : lap.label));
+    if (reference) this.keys.append(item(REFERENCE, reference.label));
   }
 }

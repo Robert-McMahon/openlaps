@@ -99,15 +99,16 @@ select {
 .tabs {
   display: flex;
   align-items: stretch;
-  gap: 2px;
+  flex-wrap: wrap;
+  gap: 0 2px;
   min-width: 0;
-  overflow-x: auto;
 }
 
 .tab {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 32px;
   padding: 0 12px;
   border-bottom: 2px solid transparent;
   color: var(--text-secondary);
@@ -197,14 +198,50 @@ select {
   background: #1d3552;
 }
 
-.status {
-  margin-left: auto;
-  white-space: nowrap;
+/* The tabs and the status share what is left of the header's row, or take the
+   next row together when the tabs do not fit in it. In a window too narrow for
+   both, the status drops below the tabs, and then the tabs wrap. */
+.tabs-and-status {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 0 14px;
+}
+
+.status {
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
+  justify-content: flex-end;
   gap: 12px;
+  min-width: 0;
+  min-height: 32px;
+}
+
+/* Its width does not follow its text, so a new message never moves the tabs.
+   Text that does not fit is in full in the box the button opens. */
+.status-slot {
+  flex: 1 1 0;
+  contain: inline-size;
+  min-width: 130px;
+  text-align: right;
+}
+
+.status-button {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 4px;
+  border: 0;
+  background: none;
   color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.status-button:hover {
+  color: var(--text);
 }
 
 .status .dot {
@@ -507,22 +544,73 @@ select {
   color: var(--text-secondary);
 }
 
-/* The tabs take what is left of the row, or a row of their own when that is
-   too little to read. */
 #sheets .workbook {
   min-height: 32px;
 }
 
-#sheets .tabs {
-  flex: 1 1 0;
-  min-height: 32px;
+/* ---- boxes dropped from a button ---- */
+
+.popup {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid #555555;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 50%);
 }
 
-@media (max-width: 1500px) {
-  #sheets .tabs {
-    order: 1;
-    flex-basis: 100%;
-  }
+.menu {
+  min-width: 170px;
+}
+
+.menu button {
+  display: block;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu button:hover {
+  background: #2e2e2e;
+}
+
+.menu-heading {
+  padding: 3px 8px;
+  color: var(--text-secondary);
+}
+
+.menu hr {
+  margin: 5px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.status-details {
+  max-width: 360px;
+  padding: 10px 12px;
+}
+
+.status-details dl {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 3px 18px;
+  margin: 8px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-details dt {
+  color: var(--text-secondary);
+}
+
+.status-details dd {
+  margin: 0;
 }
 
 /* Readouts: a grid of values, coloured by their limits. */

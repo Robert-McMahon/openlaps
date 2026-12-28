@@ -34,6 +34,9 @@ corners. Sections come from the track's JSON sidecar, loaded with
 `tools/track_sections.py`; a track without any has no names and an empty
 corner table.
 
+**Panels**, at the right of the toolbar, adds a panel to the worksheet or puts
+its layout back as it started.
+
 Scroll to zoom, drag to pan, double-click to go back to the newest data or the
 whole lap. A readout shows a dash when its channel has sent nothing for 30 s,
 unless the channel is one that is only sent when it changes (see below).
@@ -44,7 +47,12 @@ Three channels come from the pit's strategy service and not from the car:
 pit stop), which stands until the next. When the session ends, or strategy has
 no figure to give, the readout shows a dash and the trace stops.
 
-The page header shows what is firing: the number of alerts and the first two
+The page header says what the page is following, with a green dot while data
+arrives and an amber one when it does not or the history cannot be read. Click
+it for the sample rate, drawing time, frame rate and where the history came
+from.
+
+The header also shows what is firing: the number of alerts and the first two
 names, amber for warnings and red when any is critical. Hover for the full
 list. It reads the notifier every 5 s and says so when the notifier does not
 answer or the alert rules have stopped reporting in. Click it to open the

@@ -13,6 +13,7 @@ from psycopg.conninfo import make_conninfo
 
 from pit.db.dsn import dsn_from_env, redacted
 from pit.db.migrate import apply_migrations, configure_deployment, discover, pending
+from pit.workbench.service import _LAPS_SQL, _SESSIONS_SQL
 
 VEHICLE = "example-club-racer"
 # openlaps.v1.ValueType numbers.
@@ -659,6 +660,54 @@ def test_lap_sectors_flatten_lap_context_without_emitting_empty_laps(migrated):
             first_crossing - timedelta(seconds=36.8),
         ),
     ]
+
+
+def test_the_workbench_splits_a_stop_between_the_two_drivers(migrated):
+    """The in lap ends at the pit entry, untimed, and stays with who drove it."""
+    first = _open_session(migrated)
+    start = datetime(2026, 7, 27, 1, 0, tzinfo=UTC)
+
+    def ms(minute: float) -> float:
+        return (start + timedelta(minutes=minute)).timestamp() * 1000
+
+    other = migrated.execute(
+        "INSERT INTO drivers (name) VALUES ('Driver B') RETURNING driver_id"
+    ).fetchone()[0]
+    second = migrated.execute(
+        "INSERT INTO stints (session_id, stint_number, driver_id, started) "
+        "VALUES ('s-1', 2, %s, %s) RETURNING stint_id",
+        (other, start + timedelta(minutes=8)),
+    ).fetchone()[0]
+    for stint, number, minute, lap_time in [
+        (first, 1, 2, 100.0),
+        (first, 2, 4, 120.0),
+        (second, 3, 14, 600.0),
+        (second, 4, 16, 120.0),
+        (second, 5, 18, 120.0),
+    ]:
+        crossed_at = start + timedelta(minutes=minute)
+        migrated.execute(_LAP_UPSERT, (VEHICLE, "s-1", stint, number, crossed_at, lap_time))
+    _insert_pit_events(
+        migrated,
+        [
+            (start + timedelta(minutes=5), "pit_entry", "PitEntry"),
+            (start + timedelta(minutes=12), "pit_exit", "PitExit"),
+            # Still in the pits: no crossing has ended that lap.
+            (start + timedelta(minutes=19), "pit_entry", "PitEntry"),
+        ],
+    )
+
+    rows = migrated.execute(_LAPS_SQL, {"vehicle": VEHICLE, "session": "s-1"}).fetchall()
+    assert [(r[0], r[1], r[2], r[3], *r[4:]) for r in rows[1:]] == [
+        (2, ms(2), ms(4), None, 120.0, "flying", True, "Driver A", 1),
+        (3, ms(4), ms(5), None, None, "in", False, "Driver A", 1),
+        (4, ms(5), ms(14), ms(12), 540.0, "stop", False, "Driver B", 2),
+        (5, ms(14), ms(16), None, 120.0, "flying", True, "Driver B", 2),
+        (6, ms(16), ms(18), None, 120.0, "flying", True, "Driver B", 2),
+    ]
+    [session] = migrated.execute(_SESSIONS_SQL, {"vehicle": VEHICLE}).fetchall()
+    assert session[0] == "s-1"
+    assert session[4:] == (ms(18), len(rows))
 
 
 def test_session_laps_number_across_a_restart_and_classify_pit_laps(migrated):

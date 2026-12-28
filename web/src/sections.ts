@@ -18,6 +18,9 @@ export interface Section {
 export interface LapLine {
   /** The lap's length in metres. */
   extent: number;
+  /** Where the car joined and left it, when that was not at the line. */
+  from?: number;
+  to?: number;
   /** When the car reached a distance into the lap, in ms. */
   timeAt(metres: number): number;
   /** Speed at a time. */
@@ -53,12 +56,17 @@ export function pieces(section: Section, extent: number): [number, number][] {
   ];
 }
 
+// Two laps of the same track end within a few metres of each other.
+const SHORT_M = 20;
+
 export function figures(section: Section, lap: LapLine): SectionFigures | null {
   if (!(lap.extent > 0)) return null;
   let time = 0;
   let minimum = Infinity;
   const runs = pieces(section, lap.extent);
   for (const [from, to] of runs) {
+    // Not driven: the car had gone into the pits, or was not out of them yet.
+    if (from < (lap.from ?? 0) || to > (lap.to ?? lap.extent) + SHORT_M) return null;
     const t0 = lap.timeAt(from);
     const t1 = lap.timeAt(to);
     if (!Number.isFinite(t0) || !Number.isFinite(t1)) return null;

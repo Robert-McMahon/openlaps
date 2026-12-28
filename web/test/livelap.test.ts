@@ -154,6 +154,39 @@ test("a finished lap is put on the reference lap's distance, and back on its own
   near(lap.extent("distance"), 1010, 0.1);
 });
 
+test("a lap that starts in the pits is placed from where it leaves them", () => {
+  const reference = finished(1, 0, 20);
+  // Stopped for 10 s off the track, then out at 150 m and round to the line.
+  const out = 110_000;
+  const lap = new LapData("s", { ...info(3, 100_000, out + 42_500), kind: "stop", out_ms: out });
+  const t: number[] = [];
+  const place: number[] = [];
+  for (let ms = 100_000; ms <= out + 42_500; ms += STEP_MS) {
+    t.push(ms);
+    place.push(150 + (Math.max(ms - out, 0) / 1000) * 20);
+  }
+  const at = place.map((m, i) => ground(m, t[i] < out ? 40 : 0));
+  lap.setColumns("position.lat", col(t, at.map((p) => p[0])));
+  lap.setColumns("position.lon", col(t, at.map((p) => p[1])));
+  // The car counts on from the lap before.
+  lap.setColumns("timing.distance", col(t, place.map((m) => m + 800)));
+  near(lap.extent("distance"), 850, 1);
+  lap.alignTo(reference.ruler());
+  near(lap.xOfT(105_000, "distance"), 0, 0.1);
+  near(lap.xOfT(out + 10_000, "distance"), 350, 1);
+  near(lap.extent("distance"), 1000, 1);
+  assert.equal(lap.delta(reference, "distance"), null);
+});
+
+test("a lap that ends in the pits keeps the length of the whole lap for its sections", () => {
+  const reference = finished(1, 0, 20);
+  const lap = new LapData("s", { ...info(2, 0, 45_000), kind: "in", time_s: null });
+  const t = Array.from({ length: 901 }, (_, i) => i * STEP_MS);
+  lap.setColumns("timing.distance", col(t, t.map((ms) => ms / 50)));
+  near(lap.extent("distance"), 900, 0.1);
+  near(lap.length(reference), 1000, 0.1);
+});
+
 test("the lap fills in by place, with its time against the reference", () => {
   const car = new Car();
   car.live.setReference(finished(1, 0, 20));

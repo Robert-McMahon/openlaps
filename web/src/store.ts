@@ -335,6 +335,39 @@ export class Store {
     }
   }
 
+  private frameLap: LapData | null = null;
+  /** A whole lap of the track, for where its corners are when no reference lap says. */
+  setFrame(session: string, info: LapInfo | null): void {
+    const held = this.frameLap;
+    if (!info) this.frameLap = null;
+    else if (held?.session !== session || held.info.start_ms !== info.start_ms) this.frameLap = new LapData(session, info);
+  }
+
+  /** The whole lap that says where the track goes: the reference lap, or failing that any clean one. */
+  frame(): LapData | null {
+    const reference = this.onLiveLap ? this.shownReference : this.laps[1];
+    for (const lap of [reference, this.frameLap, this.onLiveLap ? null : this.laps[0]]) {
+      if (lap?.info.kind === "flying" && lap.ruler()) return lap;
+    }
+    return null;
+  }
+
+  private fetchFrame(): void {
+    const lap = this.frameLap;
+    if (!lap || lap.pending.size > 0 || this.frame()) return;
+    const missing = LAP_BASE_CHANNELS.filter((name) => !lap.raw.has(name));
+    if (missing.length > 0) void this.fetchLap(lap, missing);
+  }
+
+  /** The track's sections along `frame()`, whatever the lap shown has reached. */
+  frameStretches(): Stretch[] {
+    const extent = this.frame()?.extent("distance") ?? 0;
+    if (extent <= 0) return [];
+    return this.sections.flatMap((section) =>
+      pieces(section, extent).map(([from, to]) => ({ name: section.name, kind: section.kind, from, to })),
+    );
+  }
+
   /** The reference lap beside the one being driven, while they can be compared. */
   liveReferenceLap(): LapData | null {
     return this.live.comparing ? this.shownReference : null;
@@ -355,6 +388,7 @@ export class Store {
     } else {
       this.shownReference = null;
     }
+    this.fetchFrame();
     live.advance();
     if (this.wholeLap) this.fit();
     if (this.readingBack || performance.now() < this.readBackAt) return;
@@ -423,8 +457,18 @@ export class Store {
         xOfT: (t) => live.xOfT(t),
       };
     }
-    const lap =
-      which === "frame" ? this.shownReference : this.onLiveLap ? this.liveReferenceLap() : this.laps[which];
+    if (which === "frame") {
+      const frame = this.frame();
+      return (
+        frame && {
+          key: `${frame.session}|${frame.info.lap}|distance|${frame.distVersion}`,
+          label: "",
+          columns: (name) => frame.raw.get(name) ?? null,
+          xOfT: (t) => frame.xOfT(t, "distance"),
+        }
+      );
+    }
+    const lap = this.onLiveLap ? this.liveReferenceLap() : this.laps[which];
     if (!lap || !lap.ready(this.axis)) return null;
     return {
       key: `${lap.session}|${lap.info.lap}|${this.axis}|${lap.distVersion}`,
@@ -638,15 +682,17 @@ export class Store {
     if (this.onLiveLap) return this.liveStretches();
     const lap = this.laps[0];
     if (this.kind !== "lap" || !lap || this.sections.length === 0 || !lap.ready("distance")) return [];
-    const key = `${lap.session}|${lap.info.lap}|${lap.distVersion}|${this.axis}`;
+    const extent = lap.length(this.frame());
+    const key = `${lap.session}|${lap.info.lap}|${lap.distVersion}|${this.axis}|${extent}`;
     const held = this.stretchesHeld;
     if (held && held.key === key && held.sections === this.sections) return held.stretches;
-    const extent = lap.extent("distance");
     const place = (metres: number) =>
       this.axis === "distance" ? metres : lap.xOfT(lap.tOfX(metres, "distance"), this.axis);
     const stretches: Stretch[] = [];
     for (const section of this.sections) {
       for (const [from, to] of pieces(section, extent)) {
+        // An in lap ends before the last of them.
+        if (from >= lap.extent("distance")) continue;
         stretches.push({ name: section.name, kind: section.kind, from: place(from), to: place(to) });
       }
     }
@@ -826,13 +872,17 @@ export class Store {
   /** Called every frame in a lap view: fetch what the laps shown still lack. */
   private ensureLaps(): void {
     for (const lap of this.laps) if (lap) this.fetchLacking(lap);
+    this.fetchFrame();
     const [lap, reference] = this.laps;
     if (lap?.ready("distance")) {
       // Both laps by where the car was. The lap's length changes by a few
       // metres; a whole lap in view stays whole.
       const whole = this.axis === "distance" && this.span === this.lapExtent() && this.end === this.span;
       reference?.alignTo(null);
-      lap.alignTo(reference?.ruler() ?? null);
+      // Without a reference lap, only a lap that starts in the pits needs a
+      // line to be placed on: its own distance does not start at the line.
+      const line = reference ?? (lap.info.out_ms ? this.frame() : null);
+      lap.alignTo(line?.ruler() ?? null);
       if (whole) this.fit();
     }
     if (this.fitWanted) this.fit();

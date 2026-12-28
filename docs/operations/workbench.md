@@ -18,6 +18,18 @@ view is one of:
 | Time range | A fixed stretch of time, or a whole session |
 | Lap | One lap against a reference lap, by distance or by time |
 
+**Session**, beside the view, chooses what to look at by name and not by date.
+A session is named by its type, days, track and number of laps, and is offered
+once its first lap is complete.
+
+| In this view | Choosing a session |
+| --- | --- |
+| Live | Replays it from its start. **Lap** then shows the lap being replayed, and goes to any stint or lap. **Car now**, or **Now**, goes back to the car |
+| Time range | Shows all of it. **Whole session** does so again after zooming in |
+| Lap | Offers its laps |
+
+**Replay from** starts a replay at an exact time.
+
 | Panel | Shows |
 | --- | --- |
 | Traces | Up to 8 channels, one lane per unit. A channel without a unit has its own lane |

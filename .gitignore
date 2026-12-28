@@ -10,6 +10,7 @@ dist/
 
 # Secrets — never committed; see example.env
 .env
+.env.bak-*
 *.creds
 *.pem
 *.key
@@ -52,3 +53,6 @@ rust/link/target/
 # Workbench front end: dependencies and build output (web/, npm run build)
 web/node_modules/
 src/pit/workbench/static/
+
+# Screenshots and files an assistant leaves in the working tree
+Claude outputs/

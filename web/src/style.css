@@ -189,6 +189,15 @@ select {
   cursor: pointer;
 }
 
+#toolbar button:disabled {
+  color: #6b6b6b;
+  cursor: default;
+}
+
+#toolbar select {
+  max-width: 420px;
+}
+
 #toolbar button:hover {
   border-color: #555555;
 }

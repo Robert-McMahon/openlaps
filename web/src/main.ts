@@ -23,6 +23,7 @@ import { MapPanel, mapPanels } from "./map";
 import { dropFrom } from "./popup";
 import { ReadoutsPanel, readoutPanels } from "./readouts";
 import type { Section } from "./sections";
+import { describeSession, lapAt, sessionAt, stintsOf, type SessionInfo } from "./sessions";
 import { alertsStrip } from "./alerts";
 import { HISTORY_UNAVAILABLE, Store, type Axis, type ChannelInfo, type Info, type LapInfo } from "./store";
 import { formatLapTime, TracePanel, tracePanels } from "./trace";
@@ -36,6 +37,9 @@ const LEGACY_KEY = "openlaps.workbench.workbook.v1";
 const DEFAULT_WORKBOOK = "default";
 const REPLAY_KEY = "openlaps.workbench.replay.v1";
 const LAPS_FRESH_MS = 15_000;
+const SESSIONS_FRESH_MS = 30_000;
+// The session picker's entry for the car as it runs, beside the sessions.
+const CAR_NOW = "now";
 const SPANS: [string, number][] = [
   ["10 s", 10_000],
   ["1 min", 60_000],
@@ -86,15 +90,6 @@ interface WorkbookEntry {
   id: string;
   name: string;
   readonly: boolean;
-}
-
-interface SessionInfo {
-  id: string;
-  type: string;
-  track: string | null;
-  start_ms: number;
-  end_ms: number;
-  laps: number;
 }
 
 /** A panel that shows another pit page: the camera player, session control. */
@@ -181,11 +176,6 @@ async function fetchWorkbook(id: string): Promise<Workbook | null> {
   }
 }
 
-function describeSession(session: SessionInfo): string {
-  const day = new Date(session.start_ms).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-  return `${day} ${session.type}${session.track ? ` · ${session.track}` : ""} · ${session.laps} laps`;
-}
-
 function describeLap(lap: LapInfo): string {
   const time = lap.time_s === null ? "–" : formatLapTime(lap.time_s * 1000, 2);
   const kind = lap.kind && lap.kind !== "flying" ? ` · ${lap.kind} lap` : "";
@@ -193,14 +183,23 @@ function describeLap(lap: LapInfo): string {
 }
 
 async function main(): Promise<void> {
+  const fetchSessions = async (): Promise<SessionInfo[] | null> => {
+    try {
+      const response = await fetch("/api/sessions");
+      if (!response.ok) throw new Error(`sessions ${response.status}`);
+      return ((await response.json()) as { sessions: SessionInfo[] }).sessions;
+    } catch (error) {
+      console.warn(error);
+      return null;
+    }
+  };
   const [info, channelList, sessionList] = await Promise.all([
     fetch("/api/info").then((r) => r.json() as Promise<Info>),
     fetch("/api/channels").then((r) => r.json() as Promise<{ channels: ChannelInfo[] }>),
-    fetch("/api/sessions")
-      .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : { sessions: [] }))
-      .catch(() => ({ sessions: [] as SessionInfo[] })),
+    fetchSessions(),
   ]);
-  const sessions = sessionList.sessions;
+  // Newest first. Read again while the page is open: see refreshSessions.
+  let sessions = sessionList ?? [];
   const store = new Store();
   store.setInfo(info, channelList.channels);
   const feed = new Feed(store);
@@ -788,10 +787,89 @@ async function main(): Promise<void> {
         const from = lap ? lap.info.start_ms : to - store.span;
         applyView({ kind: "range", from, to });
       } else {
+        // The session on screen, and the lap being driven in it.
+        const session = shownSession();
+        if (session && session.id !== lapChoice.session) {
+          lapChoice.session = session.id;
+          lapChoice.lap = null;
+          if (lapChoice.ref !== null) lapChoice.ref = "fastest";
+        }
+        if (session && store.kind === "live" && session.id === replayLaps.session) {
+          lapChoice.lap = lapAt(replayLaps.laps, store.clock())?.lap ?? lapChoice.lap;
+        }
         applyView({ kind: "lap", ...lapChoice });
       }
     };
   }
+
+  // The session, whichever kind of view it is seen in.
+  const sessionSelect = el("select", { className: "session" });
+  const sessionGroup = el("div", { className: "group" }, el("label", {}, "Session"), sessionSelect);
+
+  /** The session on screen: replayed, holding the range, or holding the lap. Null for the car as it runs. */
+  const shownSession = (): SessionInfo | null => {
+    if (store.kind === "lap") return sessions.find((s) => s.id === lapChoice.session) ?? null;
+    if (store.kind === "range") return sessionAt(sessions, store.end - store.span, store.end);
+    return store.mode === "live" ? null : sessionAt(sessions, store.clock());
+  };
+
+  const renderSessions = () => {
+    const entries: [string, string][] = sessions.map((s) => [s.id, describeSession(s, sessions)]);
+    const shown = shownSession();
+    let value = shown?.id ?? "";
+    if (store.kind === "live") {
+      entries.unshift([CAR_NOW, "Car now"]);
+      if (store.mode === "live") value = CAR_NOW;
+    }
+    // Something other than a session is on screen: say so, or the list would name one.
+    if (!value) entries.unshift(["", sessions.length === 0 ? "No sessions" : "Outside a session"]);
+    const wanted = JSON.stringify(entries);
+    if (sessionSelect.dataset.shown !== wanted) {
+      sessionSelect.dataset.shown = wanted;
+      sessionSelect.replaceChildren(...entries.map(([id, text]) => el("option", { value: id, textContent: text })));
+    }
+    if (sessionSelect.value !== value) sessionSelect.value = value;
+    sessionSelect.title =
+      store.kind === "live"
+        ? "Follow the car, or replay a session from its start"
+        : store.kind === "range"
+          ? "Show a whole session"
+          : "The session to take the lap from";
+  };
+
+  let sessionsAt = performance.now();
+  /** Ask again for the sessions, so one that starts while the page is open is offered. */
+  const refreshSessions = async () => {
+    if (performance.now() - sessionsAt < SESSIONS_FRESH_MS) return;
+    sessionsAt = performance.now();
+    const found = await fetchSessions();
+    if (!found) return;
+    const had = sessions.length > 0;
+    sessions = found;
+    renderSessions();
+    // A lap view opened before there was a session has been waiting for one.
+    if (!had && found.length > 0 && store.kind === "lap") void applyLapChoice();
+  };
+
+  sessionSelect.onchange = () => {
+    const session = sessions.find((s) => s.id === sessionSelect.value);
+    // Its value follows the replay again as soon as it is not in use.
+    sessionSelect.blur();
+    if (store.kind === "live") {
+      if (session) replayFrom(session.start_ms);
+      else followCar();
+    } else if (!session) {
+      return;
+    } else if (store.kind === "range") {
+      store.showRange(session.start_ms, session.end_ms);
+    } else {
+      lapChoice.session = session.id;
+      lapChoice.lap = null;
+      if (lapChoice.ref !== null) lapChoice.ref = "fastest";
+      void applyLapChoice();
+    }
+    refresh();
+  };
 
   // Live.
   const remembered = JSON.parse(localStorage.getItem(REPLAY_KEY) ?? "{}") as { from?: number; rate?: number };
@@ -815,18 +893,73 @@ async function main(): Promise<void> {
     };
     return button;
   });
-  liveButton.onclick = () => {
+  const followCar = () => {
     store.goLive();
     store.span = liveSpan;
     feed.sendMode();
   };
-  replayButton.onclick = () => {
-    const from = new Date(fromInput.value).getTime();
-    if (Number.isNaN(from)) return;
+  const replayFrom = (from: number) => {
     const rate = Number(rateSelect.value);
+    fromInput.value = toLocalInput(from);
     localStorage.setItem(REPLAY_KEY, JSON.stringify({ from, rate }));
     store.startReplay(from, rate);
     feed.sendMode();
+  };
+  liveButton.onclick = followCar;
+  replayButton.onclick = () => {
+    const from = new Date(fromInput.value).getTime();
+    if (!Number.isNaN(from)) replayFrom(from);
+  };
+
+  // Where in the session the replay is, and where else it can go.
+  const replayLapSelect = el("select", { title: "The lap being replayed. Choose a stint or a lap to replay from it" });
+  const replayLapGroup = el("div", { className: "group" }, el("label", {}, "Lap"), replayLapSelect);
+  const replayLaps = { session: "", count: -1, laps: [] as LapInfo[], askedAt: -Infinity };
+  const updateReplayLaps = async (session: SessionInfo) => {
+    // Its laps are asked for once, and again when the session has more of them.
+    if (replayLaps.session === session.id && replayLaps.count === session.laps) return;
+    if (performance.now() - replayLaps.askedAt < 5_000 && replayLaps.session === session.id) return;
+    if (replayLaps.session !== session.id) Object.assign(replayLaps, { session: session.id, count: -1, laps: [] });
+    replayLaps.askedAt = performance.now();
+    renderReplayLaps();
+    const laps = await lapsOf(session.id);
+    if (replayLaps.session !== session.id || laps.length === 0) return;
+    replayLaps.count = session.laps;
+    replayLaps.laps = laps;
+    renderReplayLaps();
+  };
+  const renderReplayLaps = () => {
+    const { laps } = replayLaps;
+    const option = (lap: LapInfo, text: string) => el("option", { value: String(lap.start_ms), textContent: text });
+    const between = el("option", { value: "", textContent: laps.length === 0 ? "Loading laps" : "Between laps" });
+    between.disabled = true;
+    replayLapSelect.replaceChildren(
+      between,
+      el(
+        "optgroup",
+        { label: "Stints" },
+        ...stintsOf(laps).map((s) => {
+          const entry = option(s.lap, `Stint ${s.number}${s.driver ? ` · ${s.driver}` : ""} · from lap ${s.lap.lap}`);
+          // So that the lap itself, not its stint, is what a value selects.
+          entry.value = `stint ${entry.value}`;
+          return entry;
+        }),
+      ),
+      el("optgroup", { label: "Laps" }, ...laps.map((lap) => option(lap, describeLap(lap)))),
+    );
+    followReplayLap();
+  };
+  /** Show the lap being replayed, unless the list is in use. */
+  const followReplayLap = () => {
+    if (document.activeElement === replayLapSelect) return;
+    const lap = lapAt(replayLaps.laps, store.clock());
+    const value = lap ? String(lap.start_ms) : "";
+    if (replayLapSelect.value !== value) replayLapSelect.value = value;
+  };
+  replayLapSelect.onchange = () => {
+    const from = Number(replayLapSelect.value.replace("stint ", ""));
+    replayLapSelect.blur();
+    if (from > 0) replayFrom(from);
   };
   pauseButton.onclick = () => {
     if (store.mode === "replay") store.pause();
@@ -843,18 +976,16 @@ async function main(): Promise<void> {
   };
   const liveGroups = [
     el("div", { className: "group" }, liveButton),
-    el("div", { className: "group" }, el("label", {}, "Replay from"), fromInput, rateSelect, replayButton, pauseButton),
+    replayLapGroup,
+    el("div", { className: "group" }, rateSelect, pauseButton),
+    el("div", { className: "group" }, el("label", {}, "Replay from"), fromInput, replayButton),
     el("div", { className: "group" }, el("label", {}, "Window"), ...spanButtons, followButton),
   ];
 
   // Time range.
   const rangeFrom = el("input", { type: "datetime-local", step: "1", title: "Start of the range (local)" });
   const rangeTo = el("input", { type: "datetime-local", step: "1", title: "End of the range (local)" });
-  const rangeSession = el("select", { title: "Show a whole session" });
-  rangeSession.append(el("option", { value: "", textContent: "Whole session…" }));
-  for (const session of sessions) {
-    rangeSession.append(el("option", { value: session.id, textContent: describeSession(session) }));
-  }
+  const wholeSession = el("button", { textContent: "Whole session", title: "Show all of the session on screen" });
   const applyRange = () => {
     const from = new Date(rangeFrom.value).getTime();
     const to = new Date(rangeTo.value).getTime();
@@ -863,21 +994,16 @@ async function main(): Promise<void> {
   };
   rangeFrom.onchange = applyRange;
   rangeTo.onchange = applyRange;
-  rangeSession.onchange = () => {
-    const session = sessions.find((s) => s.id === rangeSession.value);
-    rangeSession.value = "";
+  wholeSession.onclick = () => {
+    const session = shownSession();
     if (session) store.showRange(session.start_ms, session.end_ms);
   };
   const rangeGroups = [
     el("div", { className: "group" }, el("label", {}, "From"), rangeFrom, el("label", {}, "to"), rangeTo),
-    el("div", { className: "group" }, rangeSession),
+    el("div", { className: "group" }, wholeSession),
   ];
 
   // Lap.
-  const sessionSelect = el("select", { title: "Session" });
-  for (const session of sessions) {
-    sessionSelect.append(el("option", { value: session.id, textContent: describeSession(session) }));
-  }
   const lapSelect = el("select", { title: "The lap to look at" });
   const refSelect = el("select", { title: "The lap drawn behind it for comparison" });
   const previousLap = el("button", { textContent: "◀", title: "Previous lap" });
@@ -887,12 +1013,6 @@ async function main(): Promise<void> {
     ["time", el("button", { textContent: "Time", title: "Draw against time into the lap" })],
   ];
   const fitButton = el("button", { textContent: "Whole lap", title: "Show the whole lap" });
-  sessionSelect.onchange = () => {
-    lapChoice.session = sessionSelect.value;
-    lapChoice.lap = null;
-    if (lapChoice.ref !== null) lapChoice.ref = "fastest";
-    void applyLapChoice();
-  };
   lapSelect.onchange = () => {
     lapChoice.lap = Number(lapSelect.value);
     void applyLapChoice();
@@ -918,7 +1038,6 @@ async function main(): Promise<void> {
   }
   fitButton.onclick = () => store.fit();
   const lapGroups = [
-    el("div", { className: "group" }, el("label", {}, "Session"), sessionSelect),
     el("div", { className: "group" }, el("label", {}, "Lap"), previousLap, lapSelect, nextLap),
     el("div", { className: "group" }, el("label", {}, "Reference"), refSelect),
     el("div", { className: "group" }, el("label", {}, "Axis"), ...axisButtons.map(([, b]) => b), fitButton),
@@ -926,7 +1045,6 @@ async function main(): Promise<void> {
 
   /** Rebuild the lap pickers after the lap list or the choice changed. */
   const renderLapControls = () => {
-    sessionSelect.value = lapChoice.session;
     lapSelect.replaceChildren();
     refSelect.replaceChildren(
       el("option", { value: "", textContent: "None" }),
@@ -1010,6 +1128,7 @@ async function main(): Promise<void> {
   dropFrom(panelsButton, panelsMenu);
   document.getElementById("toolbar")!.append(
     el("div", { className: "group segmented" }, ...kindButtons.map(([, b]) => b)),
+    sessionGroup,
     ...liveGroups,
     ...rangeGroups,
     ...lapGroups,
@@ -1065,6 +1184,16 @@ async function main(): Promise<void> {
     for (const group of liveGroups) group.hidden = store.kind !== "live";
     for (const group of rangeGroups) group.hidden = store.kind !== "range";
     for (const group of lapGroups) group.hidden = store.kind !== "lap";
+
+    renderSessions();
+    void refreshSessions();
+    const replayed = store.kind === "live" ? shownSession() : null;
+    replayLapGroup.hidden = !replayed;
+    if (replayed) {
+      void updateReplayLaps(replayed);
+      followReplayLap();
+    }
+    wholeSession.disabled = store.kind !== "range" || !shownSession();
 
     liveButton.classList.toggle("on", store.mode === "live");
     replayButton.classList.toggle("on", store.mode !== "live");

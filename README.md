@@ -7,6 +7,10 @@ TimescaleDB storage, Grafana dashboards, strategy and alerts.
 The car is configuration. Profiles define buses, DBCs, sensors and canonical
 channels; hardware targets define the vehicle computer and its device paths.
 
+![The workbench's Live worksheet replaying a lap: readouts, engine and pressure traces, track map and g-g plot](docs/assets/workbench-live.webp)
+
+![The workbench's Lap review worksheet: speed, driver and engine traces for two laps, a corner table, the track map with corner numbers and a g-g plot](docs/assets/workbench-lap-review.png)
+
 Read the documentation site:
 
 - [Documentation home](https://robert-mcmahon.github.io/openlaps/)
